@@ -6,6 +6,10 @@ for each: files, functions, expected behaviour. Then review their changes
 with `git diff` and fix anything wrong or send it back. Do trivial edits
 (a few lines) yourself.
 
+Web research (finding and checking facts, dates, docs): hand it to `researcher`
+subagents (Sonnet), one per independent slice, with the output format spelled out.
+Judging fit, merging and anything written to a server stays in the main session.
+
 # Calnode — agent notes
 
 Go backend (SQLite, `go:embed`s the built SvelteKit SPA) + SvelteKit 5 admin UI
