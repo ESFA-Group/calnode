@@ -47,6 +47,7 @@ type managePageData struct {
 	LocationLabel   string
 	PriceLabel      string // empty on manage → the eventMeta partial omits the price row
 	MaxFutureDays   int
+	NextAvailable   bool // show the "next available" button above the time list (#254)
 	DurationMinutes int
 	CurrentStartISO string // RFC3339 for JS
 	OrganizerTZ     string
@@ -67,6 +68,7 @@ type managePageData struct {
 	BannerOpacity string // CSS opacity value, e.g. "1" or "0.6"
 	PrivacyURL    string // operator Privacy Policy URL (legalFooter + banner link)
 	TermsURL      string // operator Terms URL (legalFooter)
+	HidePoweredBy bool   // legalFooter
 	CSSVersion    string // cache-busts the /booking.css link (content hash)
 	// BookingLogicJS is the shared booking-calendar logic module, inlined ahead of the page script.
 	BookingLogicJS template.JS
@@ -97,13 +99,14 @@ func (h *Handler) ManagePage(w http.ResponseWriter, r *http.Request) {
 
 	var etName, etSlug, locType, locValue string
 	var durMins, maxDays, minNotice int
+	var showNext bool
 	var hostName, accentColor string
 	if err := h.db.QueryRowContext(r.Context(), `
 		SELECT et.name, et.slug, et.duration_minutes, et.max_future_days, et.min_notice_minutes,
-		       et.location_type, COALESCE(et.location_value,''), u.name, u.booking_accent
+		       et.location_type, COALESCE(et.location_value,''), u.name, u.booking_accent, et.show_next_available
 		FROM event_types et JOIN users u ON u.id = et.user_id
 		WHERE et.id = ?`, b.EventTypeID).
-		Scan(&etName, &etSlug, &durMins, &maxDays, &minNotice, &locType, &locValue, &hostName, &accentColor); err != nil {
+		Scan(&etName, &etSlug, &durMins, &maxDays, &minNotice, &locType, &locValue, &hostName, &accentColor, &showNext); err != nil {
 		h.logger.ErrorContext(r.Context(), "manage page: load event type", "error", err)
 		http.Error(w, "Internal server error", http.StatusInternalServerError)
 		return
@@ -157,6 +160,7 @@ func (h *Handler) ManagePage(w http.ResponseWriter, r *http.Request) {
 		DurationLabel:    durationLabel(durMins, loc),
 		LocationLabel:    locationLabel(locType, locValue, loc),
 		MaxFutureDays:    maxDays,
+		NextAvailable:    showNext,
 		DurationMinutes:  durMins,
 		CurrentStartISO:  b.StartAt.UTC().Format(time.RFC3339),
 		OrganizerTZ:      orgTZ,
@@ -185,6 +189,7 @@ func (h *Handler) renderManage(w http.ResponseWriter, r *http.Request, data mana
 	data.BannerOpacity = opacityCSS(brand.BannerOpacity)
 	data.PrivacyURL = brand.PrivacyURL
 	data.TermsURL = brand.TermsURL
+	data.HidePoweredBy = brand.HidePoweredBy
 	data.CSSVersion = bookingCSSVersion
 	data.BookingLogicJS = template.JS(bookingLogicJS) // #nosec G203 -- our own bundled JS source constant, not user input
 	data.DemoMode = h.demoMode
@@ -242,7 +247,9 @@ func (h *Handler) RescheduleByToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	updated, err := h.bookingSvc.Reschedule(r.Context(), b.ID, newStart, newEnd)
+	// "" = no availability override: a guest never has one, and moving the booking into a
+	// normal slot clears any that was recorded (see booking.Service.Reschedule).
+	updated, err := h.bookingSvc.Reschedule(r.Context(), b.ID, newStart, newEnd, "")
 	if errors.Is(err, booking.ErrDoubleBooked) {
 		h.writeError(w, http.StatusConflict, "that time slot is no longer available")
 		return
@@ -308,7 +315,7 @@ func (h *Handler) rescheduleSideEffects(bCopy booking.Booking, capturedEtID stri
 	providerInvites := h.providerInvited(ctx, bCopy.InviteDelivery, hosts)
 	_, d.Guests = guestInvitees(h.loadGuests(ctx, bCopy.ID))
 	h.applyInviteDelivery(ctx, &d, bCopy.InviteDelivery, bCopy.HostID)
-	if bCopy.InviteDelivery != booking.InviteByCalnode {
+	if !hostEventsGuestless(bCopy.InviteDelivery) {
 		d.AttachICS = !providerInvites
 	}
 	d.ICSSequence = int(bCopy.UpdatedAt.Unix())

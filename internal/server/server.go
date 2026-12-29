@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"log/slog"
+	"net"
 	"net/http"
 	"time"
 
@@ -20,7 +21,7 @@ import (
 	"github.com/calnode/calnode/internal/mailer"
 	"github.com/calnode/calnode/internal/secret"
 
-	"github.com/calnode/calnode/internal/stripe"
+	"github.com/calnode/calnode/internal/payments"
 	"github.com/calnode/calnode/internal/webhook"
 	"github.com/calnode/calnode/internal/worker"
 	"github.com/calnode/calnode/internal/zoom"
@@ -56,6 +57,30 @@ func newMCPStreamableHandler(srv *mcp.Server) http.Handler {
 		func(*http.Request) *mcp.Server { return srv },
 		&mcp.StreamableHTTPOptions{Stateless: true},
 	)
+}
+
+// envEntry pairs one environment-sourced setting with the value the database
+// resolved for the same thing. Only the name is ever surfaced — never a value.
+type envEntry struct {
+	name string
+	env  string
+	db   string
+}
+
+// shadowedEnv returns the names of environment variables that are set but overridden
+// by stored settings, so boot can say so instead of ignoring them silently (#238).
+// A variable that agrees with the database, or is unset, is not reported: only a real
+// divergence is a surprise worth warning about. Fields whose environment default is
+// non-empty (EMAIL_SMTP_PORT, EMAIL_FROM_ADDRESS) are deliberately not compared here —
+// they would warn for values the operator never set.
+func shadowedEnv(entries []envEntry) []string {
+	var out []string
+	for _, e := range entries {
+		if e.env != "" && e.env != e.db {
+			out = append(out, e.name)
+		}
+	}
+	return out
 }
 
 func BuildHandler(ctx context.Context, cfg *config.Config, db *sql.DB, logger *slog.Logger) (*handler.Handler, func()) {
@@ -123,6 +148,16 @@ func BuildHandler(ctx context.Context, cfg *config.Config, db *sql.DB, logger *s
 		live.Swap(m)
 		logger.Info("mailer: configured from database",
 			"transport", string(transport), "host", dbSMTP.Host, "port", dbSMTP.Port)
+		// Environment SMTP settings are ignored once the database holds a configuration
+		// (they seeded it on first boot). Say which ones, so a redeploy that changes an
+		// env var does not fail silently (#238).
+		if ignored := shadowedEnv([]envEntry{
+			{"EMAIL_SMTP_HOST", cfg.SMTPHost, dbSMTP.Host},
+			{"EMAIL_SMTP_USER", cfg.SMTPUser, dbSMTP.User},
+		}); len(ignored) > 0 {
+			logger.Warn("mailer: ignoring environment settings — the database configuration takes precedence; change it in Settings → Email, or clear the stored settings there to fall back to the environment",
+				"ignored", ignored)
+		}
 
 	case cfg.SMTPHost != "":
 		m, _ := h.BuildMailer(handler.SMTPConfig{
@@ -143,6 +178,8 @@ func BuildHandler(ctx context.Context, cfg *config.Config, db *sql.DB, logger *s
 	live.SetObserver(h.EmailLogObserver())
 
 	drain := func() {}
+	webhookAllowed := parseWebhookAllowedCIDRs(cfg.WebhookAllowedCIDRs, logger)
+	h.SetWebhookAllowedCIDRs(webhookAllowed)
 	whs, err := webhook.New(db, cfg.EncryptionKey)
 	if err != nil {
 		logger.Error("webhook: init failed", "error", err)
@@ -155,7 +192,8 @@ func BuildHandler(ctx context.Context, cfg *config.Config, db *sql.DB, logger *s
 		if publicURL == "" {
 			publicURL = cfg.BaseURL
 		}
-		wrk := worker.New(db, whs, logger, worker.WithMailer(live), worker.WithPublicURL(publicURL))
+		wrk := worker.New(db, whs, logger, worker.WithMailer(live), worker.WithPublicURL(publicURL),
+			worker.WithWebhookAllowedCIDRs(webhookAllowed))
 		// Notetaker jobs live in the handler package (they need LLM/S3/encKey).
 		wrk.RegisterHandler("notetaker.transcribe", h.JobNotetakerTranscribe)
 		wrk.RegisterHandler("notetaker.summarize", h.JobNotetakerSummarize)
@@ -174,6 +212,13 @@ func BuildHandler(ctx context.Context, cfg *config.Config, db *sql.DB, logger *s
 		googleClientID = dbGoogle.ClientID
 		googleClientSecret = dbGoogle.ClientSecret
 		logger.Info("Google OAuth: credentials loaded from database")
+		// Same silent-override trap as SMTP above (#238).
+		if ignored := shadowedEnv([]envEntry{
+			{"GOOGLE_CLIENT_ID", cfg.GoogleClientID, dbGoogle.ClientID},
+		}); len(ignored) > 0 {
+			logger.Warn("Google OAuth: ignoring environment settings — the database configuration takes precedence; change it in Settings → Google, or clear the stored settings there to fall back to the environment",
+				"ignored", ignored)
+		}
 	}
 
 	// Build one calendar Service and register every configured provider into it.
@@ -272,10 +317,10 @@ func BuildHandler(ctx context.Context, cfg *config.Config, db *sql.DB, logger *s
 	if dbStripe, dbStripeErr := handler.LoadStripeSettingsFromDB(db, encKey); dbStripeErr != nil {
 		logger.Warn("stripe settings: could not load from database", "error", dbStripeErr)
 	} else if dbStripe != nil {
-		if sc, err := stripe.New(dbStripe.SecretKey, dbStripe.PublishableKey, dbStripe.WebhookSecret); err != nil {
+		if sc, err := payments.NewStripe(dbStripe.SecretKey, dbStripe.PublishableKey, dbStripe.WebhookSecret); err != nil {
 			logger.Error("stripe: init failed", "error", err)
 		} else {
-			h.SetStripe(sc)
+			h.SetPaymentProvider(sc)
 			logger.Info("Stripe payments configured", "webhook_secret_set", dbStripe.WebhookSecret != "")
 		}
 	} else {
@@ -323,6 +368,9 @@ func New(ctx context.Context, cfg *config.Config, db *sql.DB, logger *slog.Logge
 	mux.HandleFunc("GET /v1/auth/magic-link/verify", loginRL(h.VerifyMagicLink))
 	mux.HandleFunc("POST /v1/auth/password/forgot", loginRL(h.RequestPasswordReset))
 	mux.HandleFunc("POST /v1/auth/password/reset", loginRL(h.ResetPassword))
+	// Second step of the three sign-ins above, for accounts with two-factor
+	// authentication. Guesses are also capped per account (see totp.go).
+	mux.HandleFunc("POST /v1/auth/totp/verify", loginRL(h.VerifyLoginTOTP))
 
 	// OAuth login (browser sessions for admin UI).
 	authRL := RateLimit(10, time.Minute)
@@ -391,6 +439,11 @@ func New(ctx context.Context, cfg *config.Config, db *sql.DB, logger *slog.Logge
 	mux.HandleFunc("POST /v1/teams/{id}/members", h.RequireAuth(h.AddTeamMember))
 	mux.HandleFunc("PATCH /v1/teams/{id}/members/{userId}", h.RequireAuth(h.UpdateTeamMember))
 	mux.HandleFunc("DELETE /v1/teams/{id}/members/{userId}", h.RequireAuth(h.RemoveTeamMember))
+	totpRL := RateLimit(10, time.Minute)
+	mux.HandleFunc("GET /v1/users/me/totp", h.RequireAuth(h.GetTOTP))
+	mux.HandleFunc("POST /v1/users/me/totp/setup", totpRL(h.RequireAuth(h.SetupTOTP)))
+	mux.HandleFunc("POST /v1/users/me/totp/enable", totpRL(h.RequireAuth(h.EnableTOTP)))
+	mux.HandleFunc("POST /v1/users/me/totp/disable", totpRL(h.RequireAuth(h.DisableTOTP)))
 	mux.HandleFunc("GET /v1/users/me", h.RequireAuth(h.GetMe))
 	mux.HandleFunc("PATCH /v1/users/me", h.RequireAuth(h.PatchMe))
 	avatarRL := RateLimit(20, time.Minute)
@@ -510,6 +563,7 @@ func New(ctx context.Context, cfg *config.Config, db *sql.DB, logger *slog.Logge
 	mux.HandleFunc("GET /v1/bookings/{id}", bookingRL(h.GetBooking))
 	mux.HandleFunc("GET /v1/bookings", h.RequireAuth(h.ListBookings))
 	mux.HandleFunc("POST /v1/bookings/{id}/cancel", h.RequireAuth(h.CancelBooking))
+	mux.HandleFunc("DELETE /v1/bookings/{id}", h.RequireAuth(h.DeleteBooking))
 	mux.HandleFunc("PATCH /v1/bookings/{id}/reschedule", h.RequireAuth(h.RescheduleBooking))
 	mux.HandleFunc("GET /v1/bookings/{id}/slots", h.RequireAuth(h.BookingSlots))
 	mux.HandleFunc("POST /v1/bookings/{id}/reassign", h.RequireAuth(h.ReassignBooking))
@@ -674,4 +728,31 @@ func seedSMTPToDB(db *sql.DB, cfg *config.Config, encKey [32]byte, logger *slog.
 	if n, _ := res.RowsAffected(); n > 0 {
 		logger.Info("mailer: seeded SMTP settings from env vars into database (env vars can now be removed)")
 	}
+}
+
+// parseWebhookAllowedCIDRs parses WEBHOOK_ALLOWED_CIDRS with the same rules as
+// TRUSTED_PROXY_CIDRS (a bare address is one host). A bad entry is logged and dropped,
+// which fails closed: that network simply stays blocked. An entry covering the cloud
+// metadata address gets a warning, because it reads as if it unblocked it and it does
+// not (netutil.ResolveSafeAllowing refuses link-local first).
+func parseWebhookAllowedCIDRs(entries []string, logger *slog.Logger) []*net.IPNet {
+	allowed, err := ParseTrustedProxies(entries)
+	if err != nil {
+		logger.Error("WEBHOOK_ALLOWED_CIDRS: ignoring unparseable entries", "error", err)
+	}
+	metadata := net.ParseIP("169.254.169.254")
+	for _, n := range allowed {
+		if n.Contains(metadata) {
+			logger.Warn("WEBHOOK_ALLOWED_CIDRS: link-local / cloud metadata addresses stay blocked whatever is listed", "cidr", n.String())
+		}
+	}
+	if len(allowed) > 0 {
+		// Log what was parsed, not what was written: a dropped entry must not read as allowed.
+		cidrs := make([]string, len(allowed))
+		for i, n := range allowed {
+			cidrs[i] = n.String()
+		}
+		logger.Info("webhooks may be delivered to these private networks", "cidrs", cidrs)
+	}
+	return allowed
 }

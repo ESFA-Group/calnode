@@ -408,7 +408,7 @@ func (h *Handler) ResendConfirmation(w http.ResponseWriter, r *http.Request) {
 		primary := primaryHost(hosts)
 		d.HostName, d.HostEmail = primary.Name, primary.Email
 		h.applyInviteDelivery(ctx, &d, b.InviteDelivery, b.HostID)
-		if b.InviteDelivery != booking.InviteByCalnode {
+		if !hostEventsGuestless(b.InviteDelivery) {
 			d.AttachICS = !providerInvites
 		}
 		d.ICSSequence = int(b.UpdatedAt.Unix())

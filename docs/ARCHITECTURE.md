@@ -79,9 +79,10 @@ It does not affect the admin event-type list or team member roster ordering.
 
 - `internal/db`: opens SQLite with **`SetMaxOpenConns(1)`** + `SetMaxIdleConns(1)`,
   **WAL** journal mode, `busy_timeout=5000`. One writer connection by design.
-- Migrations: **goose** SQL files in `internal/db/migrations/` (00001→00029). Run
-  automatically on startup. `ALTER TABLE ADD COLUMN` is reversible-by-convention
-  only (SQLite can't easily drop columns).
+- Migrations: **goose** SQL files in `internal/db/migrations/` (currently up to
+  `00080`). Run automatically on startup. `ALTER TABLE DROP COLUMN` works, but the
+  down path must re-add and backfill the column; prefer additive, nullable/defaulted
+  columns.
 
 ### ⚠️ The single-connection gotcha (bit us once)
 
@@ -109,11 +110,15 @@ partial unique index covers) — no TOCTOU between concurrent bookings.
 - **Event types:** `event_types` (+ `routing_mode` — CHECK has **four** values:
   fixed | round_robin | collective | priority; `rr_strategy`; `max_active_bookings`
   (per-invitee cap, enforced); `seat_limit` (group/class — column exists but is
-  **not enforced**); `team_id` — vestigial for routing), `event_type_hosts`
+  **not enforced**); `team_id` — vestigial for routing; `visibility` — public |
+  unlisted | private, with `internal` reserved (see Event-type visibility below);
+  `answers_in_host_email`; `redirect_url` + `redirect_with_booking_id`),
+  `event_type_hosts`
   (the host-roles table), `event_type_questions` (intake form),
   `event_type_reminders` (per-ET `hours_before`, UNIQUE).
 - **Availability:** `availability_rules` (weekly), `availability_overrides` (dated).
-- **Bookings:** `bookings` (primary `host_id`, `external_event_id`, status),
+- **Bookings:** `bookings` (primary `host_id`, `external_event_id`, status,
+  `availability_override_by` - see §19, `metadata` - see §13),
   `booking_hosts` (every attending host + `is_primary` + per-host
   `external_event_id`), `booking_attendees` (organizer + invitees),
   `booking_answers`, `booking_manage_tokens` (PK is the hashed token; TTL is
@@ -131,6 +136,25 @@ partial unique index covers) — no TOCTOU between concurrent bookings.
 All timestamps are **UTC**. Times are rendered in the host's / booker's local tz
 at the edges only.
 
+### Event-type visibility (migration 00079)
+
+`event_types.visibility` replaced the old `is_public` boolean (#272, step 1). It is one
+of `public`, `unlisted`, `private`. `internal` is allowed by the CHECK but rejected by
+the API until optional authentication lands (#269, step 2).
+
+- `public` is listed in directories and bookable by anyone.
+- `unlisted` is not listed, but anyone with the link can book it.
+- `private` is never listed and bookable by nobody.
+- `internal` is treated as private on every public surface until step 2.
+
+`internal/handler/visibility.go` is the single definition: `Listed()` (public only),
+`PublicBookable()` (public + unlisted), `Bookable(authenticated)` (adds internal) and
+`settable()` (excludes internal). `parseVisibility` fails closed: an unknown stored
+value becomes private, never public. SQL that lists event types filters
+`visibility = 'public'`; booking entry points must go through `loadBookableEventType`,
+which applies `Bookable(false)` and returns 404 otherwise. Do not test the raw string
+in a new path.
+
 ---
 
 ## 5. Security & crypto (envelope encryption)
@@ -146,7 +170,8 @@ at the edges only.
   secret), and eight `server_settings` columns: `smtp_pass_enc`,
   `google_client_secret_enc`, `zoom_client_secret_enc`, `llm_api_key_enc`,
   `stripe_secret_key_enc`, `stripe_webhook_secret_enc`, `livekit_api_secret_enc`,
-  `stt_api_key_enc` (Deepgram). Grep `_enc` across `internal/db/migrations/*.sql` for
+  `stt_api_key_enc` (Deepgram). Migration `00083` adds a fifth table,
+  `user_totp.secret_enc` (two-factor secrets, §6). Grep `_enc` across `internal/db/migrations/*.sql` for
   the current authoritative list — new integrations keep adding columns here.
 - The DEK is stored **wrapped** in `crypto_keystore`, encrypted by a **KEK** =
   `Argon2id(CALNODE_ENCRYPTION_KEY)` — params **64 MiB / 3 iterations / 2 lanes**,
@@ -155,8 +180,8 @@ at the edges only.
 - On startup the vault unwraps the DEK ("DEK unwrapped from keystore (primary)").
 - CLI tools: `rotate_key` re-wraps the **same DEK** under a new platform secret
   (it does **not** rotate the DEK or re-encrypt columns); `recover_key` unwraps via
-  the recovery escrow; `reset_admin` is a bcrypt password reset (not part of the
-  crypto subsystem).
+  the recovery escrow; `reset_admin` is a bcrypt password reset and `reset_totp`
+  removes a user's two-factor enrolment (neither is part of the crypto subsystem).
 - **Dev caveat:** with no `CALNODE_ENCRYPTION_KEY` and a non-https BASE_URL, the
   vault generates an **ephemeral per-process DEK** (so any persisted `*_enc` data is
   unreadable across restarts). Production (https BASE_URL) hard-fails without the key.
@@ -185,16 +210,35 @@ the platform/recovery secret doesn't expose secrets.
   `POST /v1/auth/magic-link/request` + `GET …/verify`, `magic_link.go`, migration
   00040 — alongside password auth.) The actual user-creation path for non-first
   users is **invites** (`invite_tokens`), not OAuth self-registration.
+- **Two-factor authentication (TOTP, `totp.go`, `internal/totp`, migration `00083`)** is
+  opt-in per user and covers the sign-ins this instance checks itself. Password, magic link
+  and password reset end in **`signIn`**, which creates either the session or, for an
+  enrolled user, a five-minute **login challenge** (hashed in `login_challenges`, cookie
+  `calnode_2fa` scoped to `/v1/auth/totp`). The challenge is not a session;
+  `POST /v1/auth/totp/verify` exchanges it plus a code for one. ⛔ **A new sign-in path must
+  call `signIn`, not `createSession`.** The paths that call `createSession` directly are
+  Google/Microsoft (the provider's second factor applies), first-user and invite claim (the
+  account is created in that request) and the demo (no enrolment).
+  Codes are RFC 6238 SHA-1, 6 digits, ±1 step, and each time step is accepted once
+  (`last_step`). Guesses are capped per account (on `user_totp`) on top of the per-IP limit:
+  every tenth wrong authenticator code in a row locks the code check, 15 minutes at first and
+  doubling up to a day, and logs a warning. A pending enrolment is discarded after ten. Enrolling needs the password again (without one, a sign-in from the last
+  15 minutes) and ends the user's other sessions; turning it off needs a code; neither
+  accepts an API key. Recovery codes are 50 random bits each, stored as an HMAC
+  under the vault key; they cannot be guessed, so they also work while the code check is locked.
+  Recovery without them: `calnode reset-totp <email>`. An admin setting a member's password
+  does not remove the member's second factor.
 - **CSRF:** cookie sessions are `SameSite=Lax` (blocks the classic cross-site write),
   plus a `SameOriginCheck` middleware (`internal/server`) that rejects a state-changing
   request whose Origin/Referer host ≠ the request Host — but only when the
   `calnode_session` cookie is present, so public booking, API-key, and manage-token
   requests are untouched. API-key auth isn't CSRF-able (custom header).
 - **Roles:** Member / Admin / Owner. `is_owner` is additive over `is_admin`.
-  Owner-gated actions: revoke admin, transfer ownership. Admins can promote a
-  member to admin (but not demote another admin), cancel any booking, see all
-  bookings, manage teams/members. Safe-removal + archive
-  guards prevent orphaning.
+  Both `/v1/setup` and the browser claim make the first account the owner; `db.Migrate`
+  gives an instance without one its earliest active admin.
+  Owner-gated actions: revoke admin, transfer ownership. Admins can promote a member to admin, cancel
+  any booking, see all bookings, manage teams/members, and edit, duplicate or delete
+  any event type (§14). Safe-removal + archive guards prevent orphaning.
 - **Sign out everywhere** (`POST /v1/auth/sessions/revoke-all`, `session.go`). With no
   body it drops all of the caller's sessions **except the one that made the request** —
   "sign out my other devices", as distinct from `POST /v1/auth/logout`, which ends the
@@ -363,6 +407,30 @@ in discussion #14, issue #19.
   having something available. Fully booked days *are* still openable, deliberately - a
   list of struck-through times explains itself better than a dead date.
 
+### Showing the next available time
+
+`event_types.show_next_available` (migration 00074, **default off**) opts one event type
+into a button above the time list that opens the soonest free day. Requested in
+discussion #254.
+
+- **Worked out in the browser from the free list.** `loadNextAvailable` in book.html and
+  manage.html reads `/slots` month by month from today and stops at the first free
+  slot. It never reads `taken`, which would advertise a struck-through time, and it never
+  walks past `maxDate`, so it cannot run beyond `max_future_days`. `monthsToProbe` and
+  `earliestFreeSlot` live in `assets/booking-logic.js` and are unit tested.
+- **Silent when unsure.** A failed request or a `degraded` response shows nothing: a
+  check that fell over is not the same as "nothing is available".
+- **Timezone.** The server already applies the requested timezone to `/slots`, so the
+  page only formats. Changing the timezone restarts the search.
+- **Reschedule.** manage.html leaves out the booking's own current start, so the button
+  offers the next time the booking could move to.
+- **Two copies of the button.** On narrow screens the calendar step hides the right
+  column, so a second copy sits above the calendar there and `booking.css` shows one
+  at a time.
+- **Embed widget.** It does not load `booking-logic.js`, so `embed.js` mirrors the two
+  helpers and reads `show_next_available` off `/public`. It places its two copies by its
+  own width (the step classes), not by the viewport media query `booking.css` uses.
+
 ### Explaining an empty day, and the minimum-notice gap
 
 Two silences on the booker-facing surfaces, issue #20. A day with nothing on it used to
@@ -433,6 +501,16 @@ have gained or lost people since. Every reschedule keeps the booking's length.
 
 Google Meet and Teams event types can opt into `allow_phone_call`. Their booking page and widget then accept an optional `phone` value. A valid number selects a telephone appointment; leaving it empty preserves video. The booking stores its own location type so management pages, calendar retries, and paid confirmation do not generate a video link for a telephone appointment. Event duplication preserves the setting.
 
+On those event types the booking page and widget ask the attendee to choose explicitly, video (the default) or phone, and send the pick as `location_choice`; the number field is shown and required only for a phone call. `CreateBooking` honours the field only on an online event type with `allow_phone_call`: `"phone"` there needs a valid number and is refused with 400 otherwise, never downgraded to the video meeting. `"phone"` on any other event type is refused too, since silently booking video when the attendee asked for a call is the worse failure. `"video"` never fails: a number sent with it is dropped, and the meeting link falls back as for any video booking. Without `location_choice` the number alone decides, as before, which keeps API clients, MCP and cached copies of the widget working. `phone_outbound` ignores the field.
+
+Intake questions of type **`phone`** (migration 00078, #260) collect a number that is safe to hand on as is (SMS gateway, CRM, dialler). `validateAnswersCore` stores it in **E.164** (`+48600100200`) via `normalizePhoneAnswer`, keeping what the attendee typed in `booking_answers.raw_value` when it differs (exposed as `raw_value` on `GET /v1/bookings/{id}/answers`). The rules: the input must pass the same lenient `validPhone` as the phone location; an explicit `+` or `00` prefix wins, so `+44` is never rewritten to the default (a `(0)` after it, `+44 (0)20` or `0044 (0)20`, is dropped); otherwise the question's `default_country_code` is prepended after dropping a national trunk `0` (kept for the Italian numbering plan, `+39`/`+378`/`+379`); extensions are refused (no E.164 form); the result must be 8-15 digits. A number that can't be normalised, or a national one on a question without a default code, is **refused** rather than stored as typed: with `err_phone_country_code` when the country code is what's missing (a national number, no default), otherwise `err_invalid_phone`. This is a shape check, not a numbering-plan validator. Because it runs in `validateAnswersCore`, the booking page, the widget, MCP and the assistant all get the same result. Webhooks and the answers endpoint carry the E.164 value; there is deliberately no special top-level `attendee_phone`. Both surfaces with a form render a `tel` input (`book.html`, `embed.js`); the manage page has no intake form.
+
+The `phone_outbound` location type ("we'll call you") is the outbound counterpart: the host calls the attendee. The event type carries no number (`validateLocation` requires none); the booking page and widget show a required `phone` field instead, and `CreateBooking` refuses a missing or invalid number with HTTP 400 rather than falling back to another meeting type. A valid number is stored exactly like the `allow_phone_call` path (`bookings.location_type = "phone"`, `location_value = "tel:<number>"`), so calendar events, emails, webhooks and the manage page treat it as an ordinary telephone appointment. The manage page needs no field of its own: a reschedule keeps the booking's stored number. The shared booking core (`createBookingForSlug`) refuses these event types, because the assistant and MCP cannot collect the number, and the booking page and widget hide the assistant for them.
+
+A confirmed booking is a **final state** on all three booking surfaces (#268). A page that kept its calendar live and re-enabled its submit button after confirming invited a second booking under a different email, which `max_active_bookings` cannot catch. On `book.html`, `finalize()` (on success, and on the return from Stripe Checkout) disables the calendar, month navigation, timezone and submit, resets the form, and every handler checks the `finalized` flag rather than relying on the markup alone; a `submitting` flag also drops a second submit while the first request is in flight. "Book another time" is a fresh load of the page without the Stripe return parameters, so no picked day, slot or host state survives. The embed widget renders its calendar disabled while `state.view === 'confirm'` and refuses a second submit; its "Book another time" resets the widget's own state and reloads the month, never navigating the host page. On `manage.html` the success views (rescheduled, cancelled) are final: `showView` no longer leaves them and neither action can be sent again, because the page's times describe the booking as it was; a reload shows it as it now is. `TestBookPage_confirmationIsFinal` runs book.html's real page script under node against a small fake DOM (`testdata/book_final_state.js`) to check that a second submit sends nothing; the widget and manage page are pinned at source level.
+
+An event type can set a **post-booking redirect** (`redirect_url`, `redirect_with_booking_id`, migration 00077, #268), typically the operator's own thank-you page, where site analytics count the conversion. Although admin-configured, it is an open-redirect surface, so it is checked three times: `validRedirectURL` when the event type is saved (absolute https, a host, no credentials: `https://trusted.example@evil.example/` reads as one site and goes to another; no whitespace or control characters; at most 2000 characters), `servedRedirectURL` when a page or the widget is given it (a stored value that no longer passes is served as no redirect and logged), and `redirectTarget` in the browser right before use (`booking-logic.js`, mirrored in `embed.js`). `redirect_with_booking_id` appends `?booking_id=`; it is off by default because the booking id is a lookup key (`GET /v1/bookings/{id}` is public). On `book.html`, `finalize()` shows a "Continue" button and navigates after a short delay (`REDIRECT_DELAY_MS`), which leaves time for the dataLayer/GA4 conversion pushed right after it; this covers the return from Stripe Checkout too, whose success URL carries `booking_id` for that purpose. The **embed widget never navigates the host page**: its confirmation offers "Continue", which opens the redirect in a new tab (`noopener`). The manage page does not redirect: a reschedule or a cancellation is not a conversion.
+
 `internal/booking/service.go` (transactions) + `internal/handler/booking_handler.go`
 (HTTP + async side effects).
 
@@ -479,10 +557,35 @@ Google Meet and Teams event types can opt into `allow_phone_call`. Their booking
   - **Teams resolve through membership**, not `event_types.team_id`: that column exists
     but nothing writes it, because a team is a shortcut for populating
     `event_type_hosts`. A member of two teams therefore appears under both.
+  - **Change feed: `updated_since` (+ `after_id`).** `GET /v1/bookings?updated_since=<RFC 3339>`
+    returns every booking whose row changed at or after that instant, **cancelled
+    ones included** (an explicit `status` still narrows), ordered by
+    `(updated_at, id)` ascending; `order=desc` is refused. It combines with the other
+    filters and with `limit`/`offset`. To resume exactly, pass the last item's
+    `updated_at` as `updated_since` and its `id` as `after_id`: the bound becomes the
+    keyset `(updated_at, id) > (updated_since, after_id)`, so ties neither repeat nor
+    get skipped. Without `after_id` the bound is inclusive (boundary rows come back;
+    dedupe by id). It is the catch-up path next to webhooks (§13), not a replacement.
+    An erasure delete (`DELETE /v1/bookings/{id}`) leaves no row, so it never appears
+    in the feed. An upcoming booking has to be cancelled before it can be deleted, so the
+    feed has already reported that cancellation; a consumer that mirrors past bookings
+    has to treat the feed as additive.
+    - `updated_at` is owned by triggers (migration 00075): any UPDATE of a bookings
+      row, and an RSVP on its organizer attendee, stamps it, so a write path that
+      forgets the column can't hide a change. Values are whole-second RFC 3339, the
+      same string the API returns, so an item's `updated_at` is usable verbatim;
+      00075 normalised the previously mixed formats (DEFAULT ms vs Go RFC3339Nano),
+      which didn't sort lexicographically. Index `(updated_at, id)`.
+    - **The current second is held back** (`updated_at < now`, truncated to the
+      second): a later write in that second would share its `updated_at` and could
+      sort in behind a cursor already handed out. Writes are serialised on the single
+      connection (§17), so once a second has passed its group is complete. Cost: a
+      change shows up to ~1 s late.
 - **Public-surface abuse controls:** the `/slots` endpoint is rate-limited (60/min/IP,
   `slotsRL`) and `POST /v1/bookings` (20/min/IP, `bookingRL`); a per-email hourly cap
   (`maxBookingsPerEmailPerHour`) backstops rotating-IP spam; and the booking form has a
-  hidden **honeypot** (`company`) that rejects bots. Booker email *verification* is
+  hidden, read-only **honeypot** (`hp_extra`) that rejects bots; `readonly` keeps browser
+  autofill from filling it for a real person. Booker email *verification* is
   intentionally absent — it would need a pending-booking state (a deliberate non-goal).
 - **Cancel:** `CancelBooking` (admin) and `CancelByToken` (manage link) share
   `Handler.cancelSideEffects` — loops `booking_hosts`, cancels each host's calendar
@@ -493,7 +596,9 @@ Google Meet and Teams event types can opt into `allow_phone_call`. Their booking
 - **Reschedule:** `RescheduleBooking` (admin) + `RescheduleByToken` share
   `moveCalendarEvents` — `Service.UpdateEvent` moves **every** assigned host's event to
   the new time. The overlap re-check covers **all** the booking's hosts, not just
-  the primary.
+  the primary. `Service.Reschedule` also resets `availability_override_by` on every
+  move (§19): these two paths always pass "no override", so a normal reschedule clears
+  it.
 - **Reassign:** `ReassignHost` swaps the primary host (archive/resolve flow), moves
   the calendar event old→new, and keeps `booking_hosts` in sync so later
   cancel/notify fan-out targets the right person.
@@ -559,8 +664,13 @@ type only saves with usable join info: Teams/Meet need an auto-capable connected
 calendar **or** a valid manual link (host-checked); Zoom/Video link need a valid https
 URL (Zoom host-checked); Phone needs a phone number; In-person is free-form. Enforced
 on create (when location is explicit) and on update **only when location actually
-changes**, so editing an unrelated field on a legacy event type never trips it. New
-event types get a **smart default** location from the owner's connected calendar
+changes**, so editing an unrelated field on a legacy event type never trips it.
+A Video link (`link` / `custom_video`) URL may contain the placeholder `[random]` **in its
+path only** (never host, userinfo, query or fragment); every other location type rejects it.
+`booking.Service.Create` replaces it once with 16 random hex characters and stores the
+resulting URL as the booking's `location_value`, so emails, calendar event, ICS, API,
+webhooks and reschedule all read that one concrete link and never see the template.
+New event types get a **smart default** location from the owner's connected calendar
 (Google→Meet, work-Microsoft→Teams, else Zoom) so the common case is bookable with no
 manual link.
 
@@ -586,10 +696,24 @@ instance sender from Settings → Email (`applyInviteDelivery`, `BookingData.Hid
 No sender address means no `ORGANIZER` line, never a fallback to the host. Host copies keep
 the host as organizer and, for a `calnode` booking, leave the booker out entirely and go out as
 `METHOD:PUBLISH` (`applyHostInvite`, `ICSWithoutAttendee`), so no host calendar holds them as
-a guest it could re-invite. Reschedule, cancel, reassign and the reconciler read the mode from
-the **booking**, not the event type, so a booking is always updated through the channel
-its invite went out on. Switching an event type to `calnode` requires email to be set up
-(validated on change).
+a guest it could re-invite. `none` (migration 00071) is for integrations that deliver the
+invite themselves: the hosts' events are written guestless exactly as for `calnode`
+(`hostEventsGuestless`) and host copies behave the same, but no Calnode email to the booker
+carries an `.ics`, whatever the host's calendar (`applyInviteDelivery`). The booker's emails
+themselves still go out when email is set up; whether Calnode emails at all stays with the
+mailer and the notification settings. Reschedule, cancel, reassign and the reconciler read
+the mode from the **booking**, not the event type, so a booking is always updated through
+the channel its invite went out on. Switching an event type to `calnode` requires email to
+be set up (validated on change); `none` does not. The booking JSON carries the mode as
+`invite_delivery`, and webhooks can select it as a payload field (not in the default set),
+so an integration can tell per booking whether the booker already holds an invite.
+
+00071 widened the 00068 `CHECK` without a table rebuild: SQLite cannot alter a `CHECK`, and
+rebuilding `bookings` would mean carrying its foreign-key children and the double-booking
+index through a `NO TRANSACTION` migration (compare 00042, which rebuilt only
+`event_types`). Because the `CHECK` belongs to the `invite_delivery` column alone, the
+migration adds a widened copy, fills it, drops the old column and renames the copy, inside
+goose's normal transaction. The column now sits last in both tables.
 
 **RSVPs to Calnode-sent invites (migration 00069, `rsvp_inbound.go`).** A booker's
 Yes/No/Maybe is an iTIP `REPLY` their mail client emails to the invite's `ORGANIZER`. Each
@@ -763,6 +887,16 @@ as the desired state:
 - **Per-event-type customisation:** custom note bodies (`msg_*`) and custom subject
   lines (`subj_*`, migration 00026) for the four attendee emails; a blank subject
   falls back to the built-in default (`BookingData.SubjectOverride` / `subjectOr`).
+  A note still equal to the one every event type starts with (`mailer.DefaultNote*`) is
+  translated at send time (`BookingData.Note`); once edited, it is sent verbatim.
+- **Intake answers in the host's email** (`event_types.answers_in_host_email`, migration
+  00076, **default off**, #264): each host's new-booking email (on create, and to the new
+  host on reassignment) lists the attendee's answers, unanswered ones left out
+  (`Handler.hostEmailAnswers`). They travel in `BookingData.HostAnswers`, which only the
+  host templates read and which is set only on each host's copy (`notifyHosts`), never on
+  the data the attendee's email and `.ics` are built from. The calendar event description
+  is deliberately **not** used: on Google, Microsoft and CalDAV the attendee is an invitee
+  and sees it in their own invite, so it is not a host-only channel.
 - **Branding (`branding_settings.go`, migrations 00029/00050):** instance-wide
   `business_name` + `logo_url` + `banner_url` on the singleton row. Business name is the
   wordmark fallback (defaults to "Calnode") + public-page header; the logo is the email
@@ -770,6 +904,9 @@ as the desired state:
   (`/team/{slug}`) directories share the `businessHeader` partial, using the configured
   logo height (scaled by `pageLogoHeight`) and opacity, or the business name when no
   logo is set. Directory avatars remain inside the person/team card.
+  `hide_powered_by` (migration 00081, off by default) drops the "Powered by Calnode"
+  link from the `legalFooter` partial and from the embed widget, which learns it from
+  `GET /v1/event-types/{slug}/public`. Emails are unaffected.
   `GET/PATCH /v1/settings/branding` (name + opacity
   settings only); the logo and banner are each an **upload**
   (`POST/DELETE /v1/settings/branding/logo` and `.../banner`, public serve at
@@ -812,20 +949,52 @@ as the desired state:
 - `internal/webhook`: enqueues `booking.created` / `.cancelled` / `.rescheduled`
   plus the notetaker events `recording.completed` / `transcript.ready` / `notes.ready`
   (reference payloads — booking-shaped, keyed by id; consumers fetch the artifact body
-  via REST/MCP). There is **no** `booking.reminder` webhook event. Deliveries are signed
+  via REST/MCP). **`booking.reminder`** fires from the `reminder.send` job, once per
+  configured `hours_before`, so an external SMS/push sender stays stateless: Calnode keeps
+  owning scheduling, reschedules and cancellations, the receiver only delivers. It passes
+  the same gates as the reminder email (booking still `confirmed`, host's
+  `notify_reminder` on) and carries `hours_before` in `data` whatever the webhook's field
+  selection. It is enqueued **before** the email with `EnqueueOnce`: the delivery ID is
+  derived from (webhook, booking, `hours_before`, `start_at`) and inserted with
+  `INSERT OR IGNORE`, so a job retried after a failed email collapses instead of
+  delivering twice, while a reschedule (new `start_at`) gets its own event. A delivery can be
+  missed (receiver down past the retries), so a consumer that must converge pairs the
+  webhooks with the `GET /v1/bookings?updated_since=` change feed (§9) as catch-up. Deliveries are signed
   **HMAC-SHA256**, header `X-Calnode-Signature` (+ `X-Calnode-Event`/`-Delivery`),
   secret stored encrypted. The worker's HTTP client is **SSRF-guarded** (resolves
   DNS, blocks private/loopback/CGNAT/ULA IPs, dials the resolved IP to avoid
   re-resolution) since webhook URLs are user-supplied.
+- **`WEBHOOK_ALLOWED_CIDRS`** (operator env, empty by default) exempts listed private
+  networks from that guard, for a receiver in a sibling container. One rule,
+  `netutil.ResolveSafeAllowing`, is applied at save time (`validateWebhookURL`) and at
+  dial time (`SafeTransportAllowing`), so DNS rebinding between the two gains nothing.
+  Link-local / metadata and the unspecified address are refused **before** the list is
+  consulted (`blockedWebhookIP`), so listing `169.254.0.0/16` or `0.0.0.0/0` can't
+  reach `169.254.169.254`. Env-only, never an in-app setting: workspace admins create
+  webhooks, and must not be able to widen where those can reach.
 - **Per-webhook payload fields:** each webhook chooses which fields land in the `data`
   object (`webhooks.fields` JSON, migration 00027) — incl. attendee PII + intake
   answers. NULL ⇒ the original default set (so existing webhooks are unchanged and
-  never start leaking PII). The payload is enriched (`enrich`) + filtered per-webhook
+  never start leaking PII; fields added later that every booking carries, such as
+  `invite_delivery`, stay out of that set for the same reason). The payload is enriched (`enrich`) + filtered per-webhook
   (`buildData`) at enqueue time, so each subscriber gets its own `data`. New webhooks
   default to all fields ticked (self-hoster unticks what they don't want); a
   delivery-log view (status/HTTP/attempts) is in the admin webhooks page.
   Fork: opt-in `location_type`, `hosts`, `attendees` and `created_by` fields — see
   [fork-webhook-crm-fields.md](fork-webhook-crm-fields.md).
+- **Booking metadata** (`bookings.metadata`, migration 00082): integration data such as
+  UTM values and ad click ids, sent as `metadata` on `POST /v1/bookings` or through the
+  embed widget's `metadata` attribute, so the embedding site's CRM can record the lead
+  source. A flat JSON object of string values, checked by `booking.EncodeMetadata` (at
+  most 20 keys matching `^[a-z0-9_]{1,40}$`, values up to 500 characters, 4096 bytes
+  serialized; `{}` is none, stored as NULL). An API caller gets a `400` naming the
+  problem. `embed.js` mirrors the limits and drops an invalid attribute with one
+  `console.warn`, so a bad attribute never costs the attendee the booking. The
+  `metadata` webhook field is opt-in, emitted as an object and omitted when there is
+  none. It is host/integration data only: not in the booking response, the booking or
+  manage page, emails, the dataLayer, MCP or the assistant (whose create paths,
+  `createBookingForSlug`, do not take it). Reschedule, reassign and cancel update the row
+  in place, so it is kept.
 
 ---
 
@@ -837,12 +1006,109 @@ as the desired state:
 - Owners/admins can request the whole workspace: `GET /v1/bookings?scope=all`
   (gated on `IsAdmin`; ignored for non-admins so it can't escalate). The bookings
   page has a "My / All" toggle for admins with a Host column.
+- **Event types** follow the same model. A member lists what they own or host
+  (`GET /v1/event-types`); a host sees an event type read-only and only its owner may
+  change it. Admins (and so the instance owner) may manage **every** event type:
+  `GET /v1/event-types?scope=all` lists all of them (same `IsAdmin` gate, silently
+  ignored for members), and GET/PATCH/DELETE, `/hosts`, `/questions`, `/duplicate` and
+  `/test-email` accept any slug from an admin. One rule decides it,
+  `canManageEventType` (owner or admin), mostly resolved by `eventTypeForEditor`
+  (PATCH and test-email call it directly), which returns 404 rather than 403 so a
+  member cannot probe slugs. Slugs are unique per instance, so
+  the slug-addressed routes stay unambiguous.
+  The JSON carries `owned` (caller is the owner), `can_edit` (owner or admin; false =
+  read-only host) and `owner_id`; on GET and the list, `owner_name`/`owner_email`
+  whenever the caller is not the owner (PATCH and duplicate responses omit them). The admin UI gates read-only on `can_edit`, not `owned`.
+  ⛔ An admin edit never changes **whose** event type it is. Everything per-owner keeps
+  resolving to `event_types.user_id`: `validateLocation` checks the owner's calendar
+  and Zoom connections (the same rule as an owner's own edit), the editor's "Just me"
+  host is the owner, a duplicate belongs to the source's owner, and the test email
+  names the owner as host (it is still sent to the admin who asked).
+  Known limitation, unchanged by admin editing: Meet, Teams and Zoom links are minted
+  at booking time by the **primary host's** account (§10): the fixed event type's host or the assigned
+  round-robin/collective host, neither of whom has to be the owner (the host list
+  need not include them). A
+  location saved without a manual link can therefore validate against the owner and
+  still fall back to no link for a host who has no matching connection, and the test
+  email names the owner where a real booking names the primary host.
+  There is no audit table; admin changes to someone else's event type are logged as
+  `event type changed by admin` with action, owner and actor, next to the transfer log
+  line. Transfer itself (§7) is unchanged: it still moves only the caller's own event
+  type.
 
 ---
 
 ## 15. Frontend toolchain & conventions
 
 Each account can set `booking_accent` in its profile. The default preserves the dark booking controls. Booking pages, management pages, and the embed widget use the event owner's color, with a contrasting text color chosen by luminance. The profile API accepts only six-digit hex colors.
+
+**Booking colours are custom properties.** Every colour on the booking page, the manage
+page, the directory and the embed widget reads a `--booking-*` property, written as
+`var(--booking-<name>, <value>)`. The fallback is the colour the rule had before the
+properties existed, and Calnode sets none of them except the accent pair, so an
+installation that sets nothing looks exactly as before. Where one property stands for
+several of the old shades, each rule keeps its own shade as the fallback (the table
+lists them); a site that sets the property gets one colour for all of them.
+
+| Property | Paints | Fallbacks |
+|---|---|---|
+| `--booking-accent` | selected day and time, primary button, "Book another time" (set from `booking_accent`) | `#111827` (`#1f2937` primary-button hover, which the accent rule overrides) |
+| `--booking-accent-text` | text on the accent (set from the accent's luminance) | `#fff` |
+| `--booking-bg` | card, panels, inputs, buttons; text on dark fills | `#fff` (`white` on the period switch; `Field`, the browser's own field colour, on text inputs and textareas, which set no background before) |
+| `--booking-surface` | hover fill, booked ("taken") slot | `#f9fafb` |
+| `--booking-surface-muted` | available day, assistant bubble, period switch, page background | `#f3f4f6` (popup close hover `#f1f5f9`) |
+| `--booking-text` | headings, times, inputs, focus borders; fill of the dark assistant and cookie buttons | `#111827` (`#374151` day numbers and labels, `#1f2937` hover of the dark assistant and cookie buttons, `#334155` popup close) |
+| `--booking-text-muted` | secondary text, labels, back link | `#6b7280` (`#4b5563` meta and cookie text) |
+| `--booking-text-subtle` | hints, weekday headers, time zone, icons, disabled days | `#9ca3af` (`#d1d5db` disabled days, booked-slot strike) |
+| `--booking-border` | dividers, input and button borders, hovered day, initials avatar | `#e5e7eb` (`#f3f4f6` faint dividers, `#d1d5db` cookie buttons) |
+| `--booking-overlay` | popup backdrop | `rgba(15,23,42,.55)` |
+| `--booking-danger` / `--booking-danger-bg` | form errors, required star, the manage page's cancel button | `#dc2626`, `#b91c1c` / `#fef2f2` |
+| `--booking-success` / `--booking-success-bg` | confirmation check, new time on reschedule, assistant success (and its border) | `#16a34a`, `#065f46`, `#a7f3d0` border / `#dcfce7`, `#ecfdf5` |
+| `--booking-warning` / `--booking-warning-bg` | demo banner (and its border), manage page warning icon | `#78350f`, `#d97706`, `#fde68a` border / `#fffbeb`, `#fef3c7` |
+| `--booking-info` / `--booking-info-bg` | the "Book by chat" link, its border and focus ring | `#0284c7`, `#0369a1`, `#0ea5e9`, `#bae6fd`/`#7dd3fc` border, `rgba(14,165,233,.35)` focus ring / `#f0f9ff`, `#e0f2fe` |
+
+The borders of the tinted elements (assistant success message, chat link, demo banner)
+read the state colour, not its tint, so a theme that sets both keeps a visible edge; by
+default they keep their pale shades. Box shadows stay fixed (translucent black reads on
+any background). Icons stroke in
+`currentColor`, so the confirmation check and the manage page's state icons follow
+`--booking-success`, `--booking-warning` and `--booking-text-muted`.
+
+An embedder themes the inline widget with one rule; custom properties inherit into the
+shadow root although `:host` resets everything else with `all: initial`:
+
+```css
+calnode-booking {
+  --booking-bg: #0b1220; --booking-surface: #1f2937; --booking-surface-muted: #1f2937;
+  --booking-text: #f9fafb; --booking-text-muted: #9ca3af; --booking-text-subtle: #6b7280;
+  --booking-border: #374151; --booking-overlay: rgba(0, 0, 0, .7);
+  --booking-danger: #f87171;  --booking-danger-bg: #450a0a;
+  --booking-success: #4ade80; --booking-success-bg: #052e16;
+  --booking-warning: #fbbf24; --booking-warning-bg: #451a03;
+  --booking-info: #38bdf8;    --booking-info-bg: #082f49;
+}
+```
+
+A dark card needs a light accent: the default accent `#111827` would leave the selected
+day, the selected time and the primary button almost invisible on it, and no dark card
+colour fixes that. The accent is not a page rule but the account's **Booking accent color**
+(Settings -> Profile, `booking_accent`, e.g. `#60a5fa`); `embed.js` sets it inline on the
+host element and Calnode picks the text colour on it by luminance.
+
+The popup (`data-calnode-popup`) renders its widget inside its own shadow root, which no
+page rule reaches, so `openPopup` copies every `--booking-*` colour the trigger resolves
+(`getComputedStyle`, empty values skipped) onto the popup host (`POPUP_THEME_PROPS` in
+`embed.js`, kept equal to this list by `TestPopupThemePropsMatchTheList`). One rule
+therefore covers both modes, `calnode-booking, [data-calnode-popup] { --booking-…; }`;
+values on `:root` reach popups too, by inheritance. The values are copied when the popup
+opens; a theme switch while it is open shows from the next opening. `window.Calnode.openPopup(slug, lang,
+trigger)` takes the element to copy from as an optional third argument. The booking, manage
+and directory pages read the properties from `:root` (operator Head HTML). The accent pair is the exception: the widget sets it inline on its host element
+from `/public`, and the pages set it on `<body>`, so it stays per account.
+`TestBookingColoursUseCustomProperties` fails on a colour written outside a
+`var(--booking-*)` in `booking.css`, the widget's style layer and icons, and the page
+templates; `frontend/src/booking-theme.test.ts` checks the computed colours in a real
+browser, with and without a host rule.
 
 - Svelte 5, SvelteKit 2 (adapter-static SPA), Vite 8 (Rolldown), Tailwind v4
   (`@tailwindcss/vite`), shadcn-svelte (nova style) + bits-ui, tailwind-variants 3,
@@ -962,20 +1228,25 @@ Each account can set `booking_accent` in its profile. The default preserves the 
 - **Teams on personal Microsoft accounts** — `teamsForBusiness` is work/school only,
   so a personal Microsoft account can't auto-mint Teams links; the organizer must
   supply a manual link (validated, and surfaced in the editor hint).
-- **The admin SPA does not lay out below ~600px.** On the settings pages the nav and the
-  content sit in one flex row with no stacking breakpoint, so the content column is
-  squeezed to near-zero width and text wraps into a tall vertical sliver. Measured on
-  Settings → Profile at a 535px viewport: the `mx-auto max-w-4xl px-8` shell reported a
-  151px client width and the form column 0. Affects every settings page, not one
-  component, so the fix is a breakpoint in the settings shell rather than per-page
-  patching. The **public** booking surfaces are unaffected and are verified on mobile;
-  this is admin-only. Deferred 2026-08-22, not a regression.
+- **The admin SPA does not fully lay out below ~600px.** *Phase 1 landed (#226/#227): the
+  outer shell now stacks below `md` — the sidebar is an off-canvas drawer, a compact
+  header carries the menu button, and content scrolls instead of clipping.* Still future
+  work: the settings sub-nav (`frontend/src/routes/settings/+layout.svelte`, `flex gap-8`
+  with a `w-44 shrink-0` nav) does not stack, so settings pages still squeeze their form
+  column; and list/table views and multi-column forms need the phase 2/3 treatments.
+  Measured before phase 1 on Settings → Profile at 535px: the shell reported a 151px
+  client width and the form column 0. Affects every settings page, so that half is a
+  breakpoint in the settings shell rather than per-page patching. The **public** booking
+  surfaces are unaffected and are verified on mobile; this is admin-only.
 - **LiveKit room is not translated** - the booking surfaces, emails and calendar invites
-  ship in 9 languages (§23), but the in-browser meeting UI is ~45 hardcoded English
+  ship in 12 languages (§23), but the in-browser meeting UI is ~45 hardcoded English
   strings. It has its own vanilla-JS asset pipeline and shares no string plumbing with
   the Go templates, so it needs a small runtime `t()` of its own. Separate work, not hard.
-- **Plural rules are 2-form only** (§23) - shipping Polish, Russian or Arabic correctly
-  needs a real CLDR plural-category selector first.
+- **Plural rules are 2-form only** (§23) - every plural-bearing key splits on `n == 1` and
+  nothing else. Polish and Russian ship despite that because their keys dodge the
+  missing categories: durations use invariant abbreviations (`godz.`, `min`, `ч`), and
+  `hostsLabel`'s `other`/`others` pair is correct for every count. Arabic still needs a
+  CLDR plural-category selector before it can ship.
 - **OAuth app verification** — the Google and Microsoft apps should go through
   publisher verification before wide public use to avoid "unverified app" warnings.
 
@@ -985,10 +1256,10 @@ Each account can set `booking_accent` in its profile. The default preserves the 
 
 A Model Context Protocol server is compiled into the binary on the official Go SDK
 (`github.com/modelcontextprotocol/go-sdk`). `Handler.MCPServer()`
-(`internal/handler/mcp.go`) builds one server instance exposing eight typed tools
+(`internal/handler/mcp.go`) builds one server instance exposing ten typed tools
 (schema generated from Go structs): `list_event_types`, `get_event_type`,
 `get_available_slots`, `create_booking`, `get_booking`, `reschedule_booking`,
-`cancel_booking`, `list_bookings`. `list_bookings` filters (`status`, `date_from`,
+`cancel_booking`, `list_bookings`, `get_meeting_notes`, `get_transcript`. `list_bookings` filters (`status`, `date_from`,
 `date_to`, `event_type_id` as a slug, `host_id`, `team_id`) and pages (`limit`,
 `offset`, with `total` in the result) through the same SQL path as the REST list
 (§9) - it used to load everything and filter the slice in Go.
@@ -1018,9 +1289,84 @@ types that have required questions.
   (`ListByHost`, host-scoped `Cancel`), admins/owner get the whole workspace
   (`ListAll`/`CancelByID`). The stdio transport has no bound caller → full access (local
   operator). `list_event_types`/`get_available_slots`/`create_booking` are the public
-  booking surface (unscoped). Tools translate between the slug they expose as
+  booking surface: gated by `is_active` and by event-type visibility (`public` and
+  `unlisted` bookable, `private` never), and unscoped apart from `skip_availability`
+  below. Tools translate between the slug they expose as
   `event_type_id` and the internal booking id. Gap: `create_booking` does not yet honour
   an `idempotency_key` (REST-only).
+- **Availability override (`skip_availability`, #270).** `create_booking` and
+  `reschedule_booking` accept an
+  optional `skip_availability` for a time the public calendar would never have offered,
+  such as an appointment agreed on the phone. It is an admin action with a record, not
+  "skip validation":
+  - **What it skips:** minimum notice, `max_future_days` and the hosts' availability
+    windows (weekly rules and date overrides) - the three rules in `validateBookingTime`,
+    which takes the bypass as a parameter (`validateRescheduleTime` hands it through).
+    `filterAvailableHosts`, which re-checks the same windows per host on create, still
+    runs for round robin (see below) and is left out only for fixed and collective
+    under a waived refusal, where every candidate has a seat and filtering would drop
+    the host outside their hours from the booking instead of booking them.
+    **Nothing else:** the overlap checks in `booking.Service.Create` and `Reschedule`,
+    host resolution, intake answers, the paid-event refusal and, on create, the
+    external calendar busy check (`calendarFreeHosts`) all still run. Reschedule has
+    never had a calendar busy check, with or without the flag, so nothing is lost there. A time that collides with an existing booking is refused with the
+    flag exactly as without it.
+  - **Not in the past, flag or not.** Waiving minimum notice does not waive the floor
+    underneath it: a start that has already passed is refused under the flag with
+    `errStartInPast`, on create and on reschedule, and is never treated as a waivable
+    availability refusal. Without the flag it stays the ordinary `errSlotUnavailable`
+    for every caller; only `reschedule_booking` answers with the same explicit message
+    in both cases, since "resend with `skip_availability`" would be wrong advice there.
+  - **Who:** owners and admins only. `mcpAvailabilityOverride` (`mcp_oauth.go`) reads the
+    caller bound by `MCPCallerMiddleware`; no tool argument can grant it. It runs before
+    anything is loaded (on reschedule, before the member's "booking not found" check,
+    so the refusal reads the same whether or not the booking exists), and anyone else
+    gets an explicit tool error and no booking or change - the flag is never silently
+    dropped, because that would book and look as if it had worked. The stdio transport
+    has no bound caller and is refused too: there is no user to record.
+  - **The record:** `bookings.availability_override_by` (migration 00080; nullable, no
+    foreign key, so removing a user neither is blocked by it nor erases it) holds the
+    acting user's id, written in the same INSERT as the booking, or in the same UPDATE
+    as the new times. Flag and actor travel as one value (`overrideBy`, empty for none)
+    from the tool down to the SQL, so the checks cannot be skipped without the id being
+    stored. The column is not exposed in `bookingJSON`, which also serves the public
+    create response, nor in webhooks.
+  - **It means "where this booking currently sits".** `booking.Service.Reschedule` takes
+    `overrideBy` and writes the column on every move: a reschedule under the override
+    names whoever made that move (replacing an earlier actor), and every ordinary
+    reschedule clears it to NULL - through MCP, the admin REST endpoint or the guest's
+    manage link alike, since all three go through `Reschedule`. The gate hangs on the
+    target time, not on the booking's history: a booking placed by an override can be
+    moved into a normal slot by anyone who could move it anyway.
+  - **Reschedule refusals are told apart.** Without the flag, a target that fails notice,
+    window or hours is refused by `reschedule_booking` with a message naming the reason
+    and the flag (`errRescheduleOutsideAvailability`); a collision keeps "that time slot
+    is no longer available". Only the MCP wording differs - REST and the manage page
+    keep their messages.
+  - **Recorded only when it was needed.** The rules are always evaluated;
+    `validateBookingTime` waives a refusal under the flag and reports that it did. For
+    a time that is normally bookable the flag changes nothing: the ordinary path runs
+    (including `filterAvailableHosts` on create) and the column stays NULL - or, on a
+    reschedule, is cleared like on any ordinary move - so it never claims an override
+    for a booking that sits in a regular slot.
+  - **Round robin keeps the host filter under the flag.** A waived refusal may have been
+    minimum notice or the booking window, which say nothing about hours, so the
+    rotation still gets only the hosts within theirs and cannot land on an out-of-hours
+    host while an in-hours one is free. Only when the filter finds nobody within hours
+    (the hours rule itself was waived) does the rotation pick among all candidates. The
+    booking is recorded either way, because a refusal was waived.
+  - **Round robin: the one case decided after the rules.** There the slot "exists" as
+    soon as one rotation host is within hours, so the rules can pass while every such
+    host is already taken (overlap or calendar busy). Under the flag, and only when
+    `filterAvailableHosts` actually removed someone, `createBookingForSlug` then tries
+    once more with exactly the hosts the filter removed - through the same calendar
+    busy and overlap checks. That pool holds nobody within their hours, so the booking
+    lands on a rotation host outside their hours by construction, and is recorded as
+    an override. Without the flag the refusal stands as before.
+  - **Where:** the MCP tools only. REST, the public booking page, the manage page, the
+    assistant and the admin UI pass "no override" explicitly; the new parameters on
+    `validateBookingTime`, `validateRescheduleTime`, `createBookingForSlug` and
+    `Service.Reschedule` make every caller say so.
 - **Authorization — the "Connect" flow** (`mcp_oauth.go`, `mcp_oauth_authorize.go`):
   Calnode is its own **OAuth 2.1 authorization server** for the `/mcp` resource, so an
   agent (Claude, ChatGPT) adds the server by URL and clicks **Connect** instead of
@@ -1213,7 +1559,7 @@ LLM summary) — the next build; consent-gated (§8.11/§15 of the PRD).
 
 ## 23. Languages (i18n)
 
-Calnode ships **9 locales**: `en` (source) · `es` · `fr` · `fr-CA` · `de` · `it` · `pt` · `nl` · `sv`.
+Calnode ships **12 locales**: `en` (source) · `es` · `fr` · `fr-CA` · `de` · `el` · `it` · `nl` · `pl` · `pt` · `ru` · `sv`. `de-x-neutral` is an opt-in wording variant, never offered in the switcher. The admin SPA catalogue is a separate system (`en`, `fr`, `de`, `nl`; only English is bundled, the others load on selection).
 
 `fr-CA` is the first **regional** locale, and it is a separate file rather than a fallback
 because the differences are real: `courriel` not `e-mail`, `reporter`/`report` not
@@ -1228,22 +1574,40 @@ picks the exact tag first (pinned in `TestResolve`).
 
 ### What is translated, and what is not
 
-Translation covers the surfaces a **booker** sees. It deliberately stops there.
+Translation covers the surfaces a **booker** sees, and the admin SPA through its own
+catalog. It deliberately stops at the LiveKit room and at content the operator wrote.
 
 | Surface | Translated? |
 |---|---|
 | Booking page (`book.html`) | yes |
 | Manage page (`manage.html`) - reschedule/cancel | yes |
 | Embed widget (`embed.js`) | yes |
-| The four emails (confirm / cancel / reschedule / reminder) | yes |
+| The four emails (confirm / cancel / reschedule / reminder) | yes - in the booker's language |
+| Host and operator emails (new-booking, cancellation and reschedule notices to the host; login link, password reset, team invitation, email-settings test) | yes - in the operator's fallback language |
 | Calendar invite title + description | yes |
 | Conversational booking assistant | yes (replies in the visitor's language) |
-| **Admin SPA** (`frontend/`) | **no** - English only, by design |
+| **Admin SPA** (`frontend/`) | **yes** - `en` + `fr` + `de` + `nl` (`frontend/src/lib/i18n/`); English is source of truth |
 | **LiveKit room** (`livekit-room.html` + `livekit-room.js`) | **no** - see below |
-| **Admin-authored content** (event names, descriptions, intake questions, custom email copy) | **no** - stored as the operator typed it |
+| **Admin-authored content** (event names, descriptions, intake questions, custom email copy) | **no** - stored as the operator typed it; an untouched default email note is translated, see §12 |
 | IANA timezone identifiers | no - shown as `Europe/Berlin`, not localized |
 
-**The LiveKit room is the one real hole.** ~45 strings in the in-browser meeting UI
+The admin SPA is a separate catalog from the booker locales. `frontend/src/lib/i18n/`
+ships nested JSON (`en.json` source of truth, `fr.json` a native-speaker translation,
+`de.json` and `nl.json` contributed translations without a separate native review).
+`t` / `tr` look up a dotted key, interpolate `{placeholders}`, and fall back to English
+then to the key itself. Only English is bundled; every other catalogue is a dynamic import
+(`loadCatalog`) fetched when that locale is first selected, so an English admin never
+downloads the others. The locale store only switches once the catalogue is in, and the
+root `+layout.ts` holds the first render until the starting locale's catalogue has loaded,
+so nothing flashes in the wrong language. If the import fails, the locale still applies and
+every string reads as English. Locale resolution is client-side: a stored preference
+(`localStorage` key `calnode-admin-locale`, set from Settings → Profile → Preferences)
+wins, then `navigator.languages` (`fr-CA` → `fr`), then English. Dates and times in the
+admin use `Intl` with that tag; the operator's existing `date_format` / `time_format` /
+`week_start` prefs still apply. Adding an admin locale is copy-the-JSON plus two
+registrations in `catalog.ts` (a loader and a display name) — see CONTRIBUTING.md.
+
+**The LiveKit room is the remaining hole.** ~45 strings in the in-browser meeting UI
 (join/leave, mute, screen share, recording banner, consent prompts, chat) are hardcoded
 English. It was excluded because the room is vanilla JS with its own asset pipeline
 (`go:embed`-ed in the handler package, not the SPA build) and shares no template or string
@@ -1271,7 +1635,14 @@ Per request, in `internal/handler/i18n.go`, highest priority first:
 The booker's resolved locale is **persisted on the booking** (`booking_attendees.locale`,
 migration 00051) so that later emails - reminders, cancellations, the reschedule notice -
 arrive in the language they booked in, not the language of whoever triggered the send.
-Host-facing sends deliberately pass a nil locale and stay English.
+Host-facing sends never use the attendee's locale: the host notifications use the
+**operator's language**, which is `server_settings.fallback_locale` (Settings → Branding).
+`applyHostInvite`
+sets it on `BookingData.HostLocale` for every host send (new booking, reschedule,
+reassignment, cancellation), and the mailer swaps it in for `Locale`. The login link,
+password reset, team invitation and the email-settings test message use it too
+(`operatorLocale`). With no or an unknown fallback setting the locale is nil and these
+emails are English.
 
 Pages that vary on this send `Vary: Accept-Language, Cookie`; the public event-type JSON
 endpoint adds it with `Header().Add` so it does not clobber the CORS middleware's
@@ -1289,9 +1660,28 @@ you is a key in the JSON instead (`internal/i18n/datetime.go`): `date_format`, `
 `dow_short_*`, `month_short_*`. That also makes per-language date shape expressible - German
 carries its own `date_format` for the ordinal period ("Mo, 22. Jun 2026").
 
+A locale does **not** have to be complete to merge. Partial catalogues are supported: any
+key a locale lacks falls back to English at lookup time (`Locale.T`), so a translation can
+land in stages instead of in one block. The practical reason is that nobody translates 169
+strings in one sitting, and requiring completeness made an in-progress language
+unmergeable - which is how community translations quietly die.
+
+The other half of that bargain is `MinCoverage` (80% of the English keys). A locale at or
+above it is offered to visitors: the language switcher, `Accept-Language` matching and the
+public API payload all read `SupportedLocales()`, which filters on it. A locale below the
+floor still exists and `?lang=<code>` still resolves, so whoever is translating it can
+check their work in situ, but no visitor is served a mostly-English booking page by
+accident. The floor is set with headroom because the English catalogue grows: adding
+strings can push a locale under it, and that is the signal to chase the translators.
+Startup logs a line for every locale it withholds and why.
+
 Three guards police a new file (`go test ./internal/i18n/`):
 
-- `TestAllLocalesHaveTheSameKeys` - no missing or unknown keys.
+- `TestLocalesHaveNoUnknownKeys` - no key that English does not have. A missing key is
+  fine now (that is the fallback), but an unknown one is always a typo or a renamed key
+  and would render for nobody. This replaced `TestAllLocalesHaveTheSameKeys`, which
+  asserted set equality in both directions and therefore rejected the in-progress locales
+  the floor exists to support.
 - `TestAllLocalesHaveMatchingFormatVerbs` - uses `fmt` **itself** as the oracle, so a locale
   that drops or reorders a `%s`/`%d` fails the test instead of emitting `%!(EXTRA…)` to a
   booker. An earlier hand-rolled parser for this was unsound (it missed indexed verbs like
@@ -1300,6 +1690,9 @@ Three guards police a new file (`go test ./internal/i18n/`):
   `month_short_*` and `clock_format` against `Intl`, skipping if node is absent. This is the
   only check that can tell `dim.` from `dim`, or catch a 12h/24h call that is wrong for the
   language. It caught a real drift on first run (`es` had `sep` where CLDR says `sept`).
+
+`TestOfferedLocalesMeetCoverageFloor` pins the invariant the three guards do not: nothing
+below `MinCoverage` is ever in `supported`.
 
 Two traps:
 
@@ -1313,8 +1706,11 @@ Two traps:
 
 ### Translation quality
 
-**Every non-English locale is an LLM draft with no native review.** The structure is
-verified by the guards above; the *wording* is not. Register was chosen per language rather
+**Most non-English locales are LLM drafts with no native review, and none has had a full
+native read.** The structure is
+verified by the guards above; the *wording* is not. `pl` is the partial exception: it was
+contributed and grammar-checked by a native speaker in #216/#220, though two developer
+edits (the CLDR date forms and `innych`) went in on top of his text. Register was chosen per language rather
 than uniformly (`fr`/`de`/`it`/`pt` formal, `es`/`nl`/`sv` informal), matching what business
 booking pages do in each market, but that too is unreviewed. Corrections via PR are welcome
 and are the expected path to improving them. Do not describe a language as production-quality
@@ -1323,9 +1719,10 @@ emails end to end.
 
 ### Known limitations
 
-- **Plurals are 2-form only** (`duration_hour_one` / `duration_hours`). Languages with
-  richer CLDR plural categories (Polish, Russian, Arabic) need a real plural-rule selector
-  before they can ship correctly.
+- **Plurals are 2-form only** (`duration_hour_one` / `duration_hours`). Polish and
+  Russian ship because their plural-bearing keys use invariant abbreviations; a language
+  with richer categories and inflected plural nouns (Arabic, for instance) needs a real
+  plural-rule selector first.
 - **`clock_format` is a boolean, not a pattern**, so "14:30 Uhr" or "14時30分" are not
   expressible - only 12h vs 24h.
 - **No RTL layout support** (declared out of scope).
@@ -1339,6 +1736,13 @@ emails end to end.
 This doc tracks the code; when you change behaviour in an area above, update the
 matching section in the same PR. Notable rounds:
 
+- **2026-11-02 — Admin SPA i18n (`en` + `fr`).** The SvelteKit admin (`frontend/`) is no
+  longer English-only. A small client-side catalog in `frontend/src/lib/i18n/` drives
+  chrome, list pages, the event-type editor, settings, and auth screens. Locale comes
+  from Settings → Profile (stored in `localStorage`) with a browser-language fallback;
+  missing keys fall back to English. Booker-facing locales (`internal/i18n/locales`)
+  are unchanged. The LiveKit room stays English (§18).
+
 - **2026-08-20 — Multi-language public surfaces (8 locales).** Booking page, manage page,
   embed widget, the four emails, the calendar invite and the booking assistant now render in
   `en es fr de it pt nl sv` (new §23). Locale is negotiated from `Accept-Language` with a
@@ -1346,7 +1750,8 @@ matching section in the same PR. Notable rounds:
   (migration 00051) so reminders match the language the booker used. Adding a language is
   adding one JSON file - proven by adding six at once with no code change. Go has no locale
   date data, so the date tables are keys in the JSON, cross-checked against `Intl`/CLDR by a
-  node-backed test. **Not translated: the admin SPA and the LiveKit room** (§18).
+  node-backed test. **Not translated at the time: the admin SPA and the LiveKit room**
+  (§18). The admin SPA gained `en`/`fr` in 2026-11; the room is still English.
 
 - **2026-06-30 — Cookie consent + legal links + shared book/manage partials.** Native
   GA4/GTM (Settings → Tracking) is now consent-gated on book.html **and** manage.html:

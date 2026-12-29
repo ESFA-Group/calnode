@@ -1,10 +1,14 @@
 package handler
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/calnode/calnode/internal/booking"
 )
 
 // The embed widget script and the stylesheet it pulls are linked WITHOUT a version
@@ -85,5 +89,137 @@ func TestBookingCSS_cacheModes(t *testing.T) {
 	h.BookingCSS(rec2, httptest.NewRequest(http.MethodGet, "/booking.css?v="+bookingCSSVersion, nil))
 	if cc := rec2.Result().Header.Get("Cache-Control"); !strings.Contains(cc, "immutable") {
 		t.Errorf("versioned Cache-Control = %q, want immutable", cc)
+	}
+}
+
+// Form controls take their font family from the UA stylesheet unless told otherwise, so
+// without this rule every button in the widget ignores the font the embedding page set
+// on <calnode-booking>. Nothing else in the suite renders CSS, so pin the rule itself.
+func TestBookingCSS_controlsInheritFontFamily(t *testing.T) {
+	if !strings.Contains(string(bookingCSS), "button, input, select, textarea { font-family: inherit; }") {
+		t.Error("booking.css no longer makes form controls inherit font-family; buttons fall back to the UA font inside the embed widget")
+	}
+}
+
+// #255: the host page can pass name/email so the booking form arrives pre-filled and
+// read-only. This is a source-level guard: the widget is a web component with no test
+// harness here, so what is pinned is that the attributes are still read and still
+// render as `readonly` (not `disabled`, which would drop the field from the tab order).
+func TestEmbedJS_identityPrefill(t *testing.T) {
+	h := &Handler{}
+	rec := httptest.NewRecorder()
+	h.EmbedJS(rec, httptest.NewRequest(http.MethodGet, "/embed.js", nil))
+	body := rec.Body.String()
+
+	for _, want := range []string{
+		`this.getAttribute('name')`,
+		`this.getAttribute('email')`,
+		`nameAttrs.readonly = 'readonly'`,
+		`emailAttrs.readonly = 'readonly'`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("embed.js no longer contains %q - identity prefill may have regressed", want)
+		}
+	}
+	if strings.Contains(body, `disabled = 'disabled'`) {
+		t.Error("identity fields use disabled, which removes them from the tab order; use readonly")
+	}
+}
+
+// The metadata="" attribute is mirrored, not shared, validation: embed.js carries its own
+// copy of booking.EncodeMetadata's limits so a value the server would refuse is dropped
+// in the browser rather than failing the attendee's booking. Source-level, like the
+// prefill guard above (no harness runs the widget); the numbers come from the Go
+// constants, so changing a limit on one side only fails here.
+func TestEmbedJS_metadataMirrorsServerLimits(t *testing.T) {
+	h := &Handler{}
+	rec := httptest.NewRecorder()
+	h.EmbedJS(rec, httptest.NewRequest(http.MethodGet, "/embed.js", nil))
+	body := rec.Body.String()
+
+	for _, want := range []string{
+		`this.metadata = parseMetadata(this.getAttribute('metadata'))`,
+		`if (self.metadata) payload.metadata = self.metadata;`,
+		`console.warn('<calnode-booking>: ignoring the metadata attribute because '`,
+		`/^[a-z0-9_]{1,40}$/`,
+		fmt.Sprintf(`keys.length > %d`, booking.MaxMetadataKeys),
+		fmt.Sprintf(`.length > %d) return 'the value of`, booking.MaxMetadataValueChars),
+		fmt.Sprintf(`new TextEncoder().encode(json).length > %d`, booking.MaxMetadataBytes),
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("embed.js no longer contains %q - the metadata attribute may have drifted from booking.EncodeMetadata", want)
+		}
+	}
+}
+
+// TestEmbedJS_phoneOutboundRequired pins the widget half of the "we'll call you" location:
+// the widget builds its own form, so the required number field and its client-side check
+// live here separately from book.html. The server refuses a missing number either way
+// (TestBookingPhoneOutbound); this keeps the widget from offering a form that can only fail.
+func TestEmbedJS_phoneOutboundRequired(t *testing.T) {
+	h := &Handler{}
+	rec := httptest.NewRecorder()
+	h.EmbedJS(rec, httptest.NewRequest(http.MethodGet, "/embed.js", nil))
+	body := rec.Body.String()
+
+	for _, want := range []string{
+		`this.info.phone_required`,
+		`phone.required = true`,
+		`'phone_outbound_number'`,
+		`if ((phoneRequired || choice === 'phone') && !phone.value.trim())`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("embed.js no longer contains %q - the required phone field may have regressed", want)
+		}
+	}
+}
+
+// TestEmbedJS_locationChoice pins the widget half of the video / phone choice (#263): the
+// radios, the number required only for a phone call, no number sent for video, and the
+// choice sent as location_choice. The server's half is TestBookingLocationChoice.
+func TestEmbedJS_locationChoice(t *testing.T) {
+	h := &Handler{}
+	rec := httptest.NewRecorder()
+	h.EmbedJS(rec, httptest.NewRequest(http.MethodGet, "/embed.js", nil))
+	body := rec.Body.String()
+
+	for _, want := range []string{
+		`name: 'location_choice', value: 'video'`,
+		`name: 'location_choice', value: 'phone'`,
+		`choiceVideo.checked = true`,
+		`'location_choice_label'`,
+		`phone.required = isPhone`,
+		`phone: choice === 'video' ? '' : phone.value.trim(), location_choice: choice`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("embed.js no longer contains %q - the video / phone choice may have regressed", want)
+		}
+	}
+}
+
+// TestEmbedJS_nextAvailable pins the widget half of the next available time (#254). The
+// widget does not load booking-logic.js, so it carries its own copies of the two helpers
+// and reads the setting off /public; a BookingLogic call here would throw on the host site.
+func TestEmbedJS_nextAvailable(t *testing.T) {
+	h := &Handler{}
+	rec := httptest.NewRecorder()
+	h.EmbedJS(rec, httptest.NewRequest(http.MethodGet, "/embed.js", nil))
+	body := rec.Body.String()
+
+	for _, want := range []string{
+		`this.info.show_next_available`,
+		`function earliestFreeSlot(slots)`,
+		`function monthsToProbe(now, maxDate, capMonths)`,
+		`if (r.degraded) return;`,
+		`t(this.i18n, 'next_available_hint')`,
+		`class: 'next-available'`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("embed.js no longer contains %q - the next available time may have regressed", want)
+		}
+	}
+	// Comments name BookingLogic as the original; only a call would throw.
+	if call := regexp.MustCompile(`BookingLogic\.\w+\(`).FindString(body); call != "" {
+		t.Errorf("embed.js calls %s, but the widget does not load booking-logic.js", call)
 	}
 }

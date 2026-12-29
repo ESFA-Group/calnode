@@ -11,7 +11,39 @@ exact tag (`ghcr.io/calnode/calnode:0.1.0`) if you need stability between upgrad
 
 ## [Unreleased]
 
+### Upgrading
+
+- **API break: `is_public` is gone.** Event types now expose `visibility`
+  (`public` | `unlisted` | `private`) instead of the `is_public` boolean, in both REST and
+  MCP payloads. An external client reading `is_public` will get `undefined` and must
+  switch to `visibility`. Migration `00079` backfills `is_public = 0` to `private`, so
+  unpublished event types stay hidden from public booking. Wisegrid staff can still
+  schedule active private types. A fourth value, `internal`, exists in the schema but
+  cannot be set yet.
+
+- **Back up the database before upgrading.** This release includes a migration (`00072`)
+  that renames two columns on `bookings` and adds one. Migrations run automatically at
+  boot, so the upgrade is the moment to want a restore point that predates it.
+
+  - **Docker or Railway.** Take the backup deliberately rather than assuming a replica
+    exists somewhere, and prove it restores while the app is still on the old version: the
+    non-destructive drill in `DEPLOY.md` §6 restores to a scratch path without touching the
+    live database. If you run without `CALNODE_ENCRYPTION_KEY`, also copy
+    `/data/calnode.key`. The replica holds the database, not the key, and a restore without
+    it will not start.
+  - **NS8 module.** Run a module backup before pulling the new image. It captures
+    `volumes/calnode-data` and `state/calnode.env`, which is where the encryption key lives.
+
+  The migration has a down path that restores both column names and keeps the data, but a
+  backup is the only safety net for anything that goes wrong between the migration running
+  and your first check that existing bookings still look right.
+
+  On Wisegrid, migration `00073` swaps only the `event_types.location_type` column
+  to support `phone_outbound`. This preserves guest limits, conference settings and
+  invite time zones on existing installations.
+
 ### Added
+
 - **Webhook fields `location_type`, `hosts`, `attendees`, `created_by` (opt-in).** `location_type`
   is the conference platform (`google_meet`, `teams`, `zoom`, ...); `hosts` lists every host as
   `{id, name, email, is_primary, is_optional}` (primary first, then by name); `attendees` lists
@@ -19,12 +51,373 @@ exact tag (`ghcr.io/calnode/calnode:0.1.0`) if you need stability between upgrad
   of the staff member who booked on the Schedule page and is omitted for bookings the booker made
   (migration 90009, `bookings.created_by`). Not in the default set, so existing webhooks are unchanged.
 
+- **Booking colours can be themed with CSS custom properties.** Every colour on the booking
+  page, the manage page, the directory and the embed widget now reads a `--booking-*`
+  property (`--booking-bg`, `--booking-text`, `--booking-border`, ...) whose fallback is
+  the colour it had before, so nothing looks different until a site sets one. An embedder
+  themes the widget with one rule, `calnode-booking { --booking-bg: ...; }`; a popup takes
+  the colours of its trigger (`[data-calnode-popup]`) or `:root`, the hosted pages read
+  them from `:root`. List and fallbacks in
+  `docs/ARCHITECTURE.md` §15 (#321).
+- **Two-factor authentication (TOTP) for the admin sign-in.** Opt-in per user under
+  Settings, Profile, with any authenticator app, plus ten single-use recovery codes. Once on,
+  the code is asked for after the password, after an emailed login link and after a password
+  reset. Google and Microsoft sign-in rely on the provider's own second factor; API keys and
+  MCP connections are unchanged. Every ten wrong codes in a row lock the code check, for
+  15 minutes at first and doubling up to a day; recovery codes keep working meanwhile.
+  If both the authenticator and the recovery codes are lost,
+  `calnode reset-totp <email>` turns it off. The secret is encrypted with the vault key.
+  Migration `00083` adds three tables and changes no existing one.
+- **Phone or video on any online location.** "Let invitees choose a phone call" was limited
+  to Google Meet and Teams. It now also works with a fixed video link (a self-hosted Jitsi
+  room, say), Zoom and the built-in video. An event type that still has the option set from
+  an earlier Meet or Teams location offers it on those locations too.
+- **Booking metadata from the embed and the API, delivered in webhooks.** A booking can
+  carry integration data such as UTM values, ad click ids or the landing page, so the
+  embedding site's CRM can record where the lead came from. Send `metadata` (a flat JSON
+  object of string values) with `POST /v1/bookings`, or set it on the widget:
+  `<calnode-booking slug="intro" metadata='{"utm_source":"linkedin","utm_campaign":"q1"}'>`.
+  Limits: 20 keys matching `^[a-z0-9_]{1,40}$`, values up to 500 characters, 4096 bytes in
+  all; the API refuses anything else with a `400`, and the widget drops an invalid
+  attribute with a console warning and still books. It is stored on the booking
+  (migration `00082`, nullable), kept through reschedule, reassign and cancel, and sent
+  only to webhooks that select the new `metadata` field, which is not in the default set,
+  so existing webhook payloads are unchanged. The attendee never sees it: not on the
+  booking or manage page, in emails, the dataLayer, MCP or the booking assistant.
+- **Hide the "Powered by Calnode" notice.** A switch under Settings, Branding removes it
+  from the booking, manage and directory pages and from the embed widget. It is shown by
+  default, and emails are unchanged.
+- **The default email notes are translated.** The four notes every new event type starts with
+  (confirmation, cancellation, reschedule, reminder) are now sent in the recipient's language
+  (English and German). A note the host has changed goes out exactly as written.
+- **Release archives carry signed build provenance.** The release job now creates a
+  [GitHub artifact attestation](https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations)
+  (SLSA build provenance, signed through Sigstore) for the standalone `.tar.gz`
+  archives, and attaches the bundle to the release as `calnode_<version>.sigstore.json`.
+  `gh attestation verify` checks that an archive was built by `docker-publish.yml`
+  in this repository from its release tag; the full command is in
+  [DEPLOY.md](DEPLOY.md#standalone-binary).
+- **German for the admin interface.** The SvelteKit admin now ships `de` alongside `en`
+  and `fr` (`frontend/src/lib/i18n/de.json`, formal *Sie*, terse). Like every non-English
+  catalogue it is a translation without a separate native review. Only English is bundled
+  now; `fr` and `de` are fetched when selected, so an English admin no longer downloads
+  them. The event-type preview's
+  end time now uses a 24-hour clock for every non-English admin locale, not only French.
+- **Dutch for the admin interface.** The admin now also ships `nl`
+  (`frontend/src/lib/i18n/nl.json`, informal *je*, like the Dutch booking pages). Pick it
+  in Settings → Profile → Preferences; a Dutch browser gets it by default. It is a
+  translation without a separate native review.
+- **Operator- and host-facing emails follow the configured fallback language.** The host
+  notifications (new booking, cancellation, reschedule), the login link, password reset,
+  team invitation and the email-settings test message now read their text from the booker
+  catalogue in the operator's fallback language (`server_settings.fallback_locale`). With no
+  fallback set, or English, the output is byte-identical to before. Attendee emails still
+  follow the attendee's own locale.
+  The new copy exists in English, German and Polish (Polish reviewed by a native speaker).
+  Where the fallback language is another shipped locale (`fr`, `fr-CA`, `es`, `it`, `nl`,
+  `pt`, `sv`, `el`), these emails mix languages: the greeting and field labels are
+  translated, while the subject and lead sentence fall back to English until that locale
+  adds the 22 new keys (`email_host_*`, `email_magic_*`, `email_reset_*`, `email_invite_*`,
+  `email_test_*`, `email_link_paste`, `email_ignore_unrequested`). Before, they were English
+  throughout.
+- **Change feed for `GET /v1/bookings`: `updated_since` (+ `after_id`).** Returns every booking
+  changed at or after an RFC 3339 instant, cancelled ones included, ordered by
+  `(updated_at, id)`. Pass the last item's `updated_at` and `id` back as `updated_since` and
+  `after_id` to resume without repeats or gaps. It combines with the existing filters and
+  `limit`/`offset`. A poller no longer has to refetch the whole window and infer cancellations
+  from bookings disappearing, and a webhook consumer can use it to catch up on missed
+  deliveries. Migration `00075` normalises `bookings.updated_at` to whole-second RFC 3339 and
+  hands it to triggers, so every change to a booking (payment transitions, meeting links,
+  RSVPs included) now moves it.
+- **Redirect after booking.** An event type can send the booker to a page of your own once
+  a booking is confirmed (Event type → General, `redirect_url`), typically a thank-you page
+  where site analytics count the conversion, optionally with `?booking_id=` appended. The
+  booking page shows a "Continue" button and moves on after a moment, also after paying
+  through Stripe. The embedded widget never leaves the host site: it offers "Continue" in a
+  new tab instead. Only absolute `https://` URLs without credentials are accepted, checked
+  when saved, when served and again in the browser. Migration `00077` adds the columns.
+- **Delete a booking for an erasure request.** Owners and admins can now permanently remove a
+  booking from the Bookings list (trash icon, confirmation dialog; `DELETE /v1/bookings/{id}`).
+  It removes the booking with its attendees, answers, manage links and host assignments, plus the
+  rows that name the person without a cascade: webhook deliveries and their queued jobs, reminder
+  jobs, idempotency records, transcripts and notes. It sends no email and fires no webhook.
+  Offered only where it is safe: an upcoming booking must be cancelled first (so the booker is
+  told and the calendar event goes); paid bookings keep their record; recordings must be deleted
+  first (they are files in object storage); and a cancelled booking whose calendar event removal
+  is still pending is refused until the reconciler has removed it. A past meeting's event stays on
+  the host's calendar, because removing it through the provider would email the guest; the
+  dialog says so. Database backups keep the data until their own retention ends.
+- **Intake answers in the host's booking email.** A per-event-type option (Notifications
+  tab, `answers_in_host_email`, off by default) lists the attendee's answers to the intake
+  questions in each host's new-booking email, and in the new host's email when a booking is
+  reassigned, so the context is at hand before the call. Only hosts get them. The
+  attendee's emails and the calendar event do not, because on Google, Microsoft and CalDAV
+  the attendee sees the event description in their own invite. Migration `00076` adds the
+  column.
+- **German without du or Sie (`de-x-neutral`).** An opt-in wording variant of the German
+  booker catalogue that addresses nobody: "Tag auswählen" rather than "Wählen Sie einen
+  Tag". It is for operators whose own site is informal, where the formal widget stands out
+  and an informal one would be wrong for everyone else. `de` is unchanged and stays formal.
+  The variant is never offered in the language switcher or matched from `Accept-Language`;
+  select it with `?lang=de-x-neutral` or `<calnode-booking lang="de-x-neutral">`.
+- **"We'll call you" phone location (`phone_outbound`).** For phone calls the host places:
+  the booking form asks the attendee for their number, required and validated, and the
+  booking is stored as a phone booking with `tel:<number>`, so tap-to-call, the calendar
+  event location and the emails work as they do for the existing phone option. No host
+  number is needed on the event type. A missing or invalid number is refused rather than
+  silently turning the call into an online meeting. The field is on the booking page and
+  in the embed widget; the manage page has no booking form and shows the stored number
+  like any other phone booking, and a reschedule keeps it.
+- **`booking.reminder` webhook event.** Fires with each configured reminder, carrying
+  `hours_before` in `data` whatever fields the webhook selected, so an external SMS or push
+  sender can stay stateless while Calnode keeps owning scheduling, reschedules and
+  cancellations. It passes the same checks as the reminder email (booking still confirmed,
+  host's reminder notifications on). Its delivery ID is derived from the booking,
+  `hours_before` and the meeting start, so a retried job does not deliver twice and
+  `X-Calnode-Delivery` can be used to dedupe; a reschedule gets its own event.
+- **`WEBHOOK_ALLOWED_CIDRS` for webhook receivers on a private network.** Webhooks still
+  refuse private, loopback, CGNAT and ULA targets by default. This operator-only env var
+  (empty by default, not an in-app setting) lists private networks they may reach, typically
+  a receiver in a sibling container. The same rule applies when the URL is saved and when it
+  is dialled. Link-local and cloud metadata addresses stay blocked whatever is listed. Only
+  list networks you control: webhook payloads carry attendee details, so a listed range is
+  trusted with that data. See `DEPLOY.md`.
+- **Phone-number intake questions.** A new question type, Phone number, renders a `tel`
+  input on the booking page and the widget, and stores the answer in international format
+  (E.164, `+48600100200`) with what the attendee typed kept alongside (`raw_value` on
+  `GET /v1/bookings/{id}/answers`). Each question can set a default country code, applied
+  only to numbers typed without one: `600 100 200` becomes `+48600100200`, while
+  `+44 20 7946 0958` keeps its own country. A number that can't be normalised is refused
+  with a message naming the question, never stored as typed. Migration `00078` rebuilds
+  `event_type_questions` to accept the new type (existing questions and answers are kept)
+  and adds the two columns.
+
+- **Next available time on the booking page.** A per-event-type setting, off by default,
+  adds a button above the time list, such as "Next available: Wed, Nov 18, 10:00 AM", that
+  opens that day. It is worked out from the free times only, walks forward month by month
+  but never past `max_future_days`, and shows nothing when the availability check failed or
+  was degraded, rather than implying there is none. It appears on the booking and reschedule
+  pages and in the embed widget. Proposed in discussion #254.
+- **Russian for the booker surfaces.** A `ru` catalogue for the booking page, manage page,
+  embed widget, attendee emails and calendar invite: 177 of the 203 booker keys, above the
+  80% floor, with a 24-hour clock. The 26 keys added later for operator-facing emails are
+  not translated, so those fall back to English in a Russian instance. The contributor
+  reports a native review; it is not independently verified, like every non-English
+  locale here.
+
+### Changed
+
+- **German booker wording.** A booking is now *verschoben* (moved) rather than *umgebucht*,
+  which reads as travel rebooking; a few other strings were made more idiomatic. The same
+  changes are mirrored in `de-x-neutral`.
+- **Booking outside availability through MCP (`skip_availability`).** A workspace owner or
+  admin can pass `skip_availability` to the `create_booking` and `reschedule_booking` MCP
+  tools to book, or move a booking to, a time the
+  public calendar would not offer: outside the hosts' working hours, inside the minimum
+  notice or beyond the booking window. It is for the appointment agreed on the phone that
+  still needs its calendar event and confirmation. The double-booking check is not affected;
+  a time that collides with an existing booking is refused either way, and so is a start that
+  has already passed. Anyone else sending
+  the flag gets an explicit error and no booking, as does the stdio transport, which has no
+  user to record. The acting user is stored in the new `bookings.availability_override_by`
+  column (migration `00080`), which is cleared again when a normal reschedule, by anyone,
+  moves the booking into a regular slot. It is recorded only when it was needed: with the
+  flag on a time that is bookable anyway, the column stays empty. For a round-robin event
+  type this includes the case where the hosts within their hours are all taken: with the
+  flag the booking goes to a rotation host outside their hours, and that is recorded. While a
+  host within their hours is free, the rotation stays with them, also when the flag waived
+  the minimum notice or the booking window. `reschedule_booking` now also says so when a
+  target is refused for being outside availability, instead of reporting it as taken.
+  MCP only: REST, the booking page and the admin UI do not
+  accept the flag. Requested in #270.
+
 ### Fixed
+
+- **Browser autofill can no longer get a real attendee rejected as a bot.** The hidden
+  honeypot field on the booking page and in the embed widget is now read-only, which
+  browsers skip when they autofill a form. (#33)
+- **Time-of-day tabs no longer overlap.** In the three-column layout the slot column is
+  narrow enough that longer labels (German "Nachmittag") ran into each other; the tabs now
+  keep their label width and wrap onto a second row when they don't fit. (#274)
+- The first account created in the browser is now the workspace owner. Before, it was only an
+  admin, so the instance had no owner and roles could not be changed. Affected instances are
+  repaired at the next start: the earliest active admin becomes the owner.
+- **"Allow phone call" asks video or phone, and a phone call needs the number.** On a
+  Google Meet or Teams event type with the phone option, the number was an optional field
+  and leaving it empty meant "video", so an attendee who wanted a call but skipped the
+  field quietly got an online meeting. The booking page and the embed widget now show an
+  explicit choice, video by default; picking a phone call reveals the number field and
+  makes it required. The choice is sent as an optional `location_choice` (`video` |
+  `phone`) on `POST /v1/bookings`: `phone` with a missing or invalid number, or on an event
+  type without the phone option, is refused with 400; `video` always books the online
+  meeting and ignores any number sent with it. Requests without `location_choice` (API
+  clients, MCP, a cached copy of the widget) behave exactly as before. `phone_outbound`
+  event types ignore the field.
+- **The host's calendar event now shows where to meet.** For a fixed video link or an
+  in-person address, the event Calnode wrote to the host's calendar had an empty location;
+  the link was only in the emails and the admin. Bookings made before the upgrade are not
+  rewritten.
 - **Reminders whose time has already passed are skipped, not sent at once.** A booking made
-  5 hours out with reminders `[24, 2]` used to get the 24-hour ("tomorrow") reminder right
-  after the confirmation, for every host and guest. Same on a reschedule to a nearer slot.
-  A reminder up to 5 minutes late still goes out. (upstream `9e8c84d2`, #266)
-- **Go toolchain 1.26.11**, for the `net/http` advisory GO-2026-6859. (upstream `05392a82`)
+  five hours ahead with reminders at 24 h and 2 h used to get the 24-hour reminder
+  immediately, next to the confirmation, as if the meeting were still a day away.
+  A reminder more than five minutes late at scheduling time is now dropped, both when the
+  booking is made and when it is rescheduled; the confirmation email covers that window.
+- **Buttons and inputs in the booking UI now use the surrounding font.** Form controls
+  take their font family from the browser stylesheet, so day cells, time slots and the
+  confirm button rendered in the system font beside text in the page font. An embedder who
+  set `calnode-booking { font-family: … }` got the brand font everywhere except on the
+  controls. Sizes, weights and control heights are unchanged.
+- **The embed widget's `lang` attribute accepts hyphenated locales.** The widget trimmed
+  the attribute to its primary subtag before sending it, so `lang="fr-CA"` loaded France
+  French. The attribute is now sent whole and the server falls back to the primary
+  language when there is no exact match, so `lang="de-DE"` still selects German.
+- **A confirmed booking is final on the booking page, the embed widget and the manage
+  page.** After confirming, the booking page left its calendar clickable and re-enabled the
+  submit button, which invited a second booking under a different email (the per-invitee cap
+  cannot catch that). Now the calendar, month navigation, timezone and form stop responding,
+  a second submit sends nothing (including a double click while the first is in flight), and
+  a "Book another time" link starts over from a fresh page. The widget does the same without
+  ever navigating the host page, and the manage page's rescheduled and cancelled screens no
+  longer lead back to actions on a booking that has changed.
+- **The timezone picker offers the full IANA list.** Settings → Profile built its list from
+  a short hardcoded set, so a timezone outside it could not be chosen. It now uses
+  `Intl.supportedValuesOf('timeZone')` where available, with a fallback list that includes
+  UTC and modern aliases; a stored value outside the list is kept and shown.
+- **A CalDAV account reconnected with different username casing no longer forks.** The
+  username is stored as typed, because a case-sensitive server treats a different casing
+  as a different principal. Reconnecting with corrected casing now absorbs the old
+  connection, its conflict/destination flags and its per-calendar choices, instead of
+  leaving a dead account that still received free/busy REPORT requests.
+- **A long event line no longer splits an accented letter or emoji.** Lines sent to a
+  CalDAV server, and lines in the `.ics` invite attached to booking emails, are folded at
+  75 octets, and a fold could fall inside a multi-octet UTF-8 character, which a strict
+  client shows as replacement characters or refuses. A fold now moves back to the start of
+  the character (RFC 5545 section 3.1). Fixes #336.
+- **German strings for the phone options.** The video/phone choice, the "we'll call you"
+  location and its telephone field showed in English on German pages.
+
+## [0.14.0] - 2026-11-08
+
+### Added
+- **French for the admin interface.** The SvelteKit admin (`frontend/`) now has a
+  lightweight i18n layer (`frontend/src/lib/i18n/`) with English as the source of truth
+  and a complete French catalogue. The language is chosen in Settings → Profile (remembered
+  in the browser) and falls back to the browser language, then to English. Dates and times in
+  the admin follow that locale. Public booking pages and emails still use the existing
+  booker catalogues; the LiveKit room stays English. The wording reads as native French
+  rather than machine translation, but it has not had a separate review, so treat it like
+  every other non-English locale here until a speaker confirms it.
+- **Polish.** The booker-facing surfaces now ship a `pl` locale: booking page, manage and
+  reschedule page, embed widget, the confirmation and reminder emails, and the calendar invite
+  text. It is selected from `Accept-Language`, a `?lang=pl` override, or the operator's
+  fallback setting, and the switcher lists it automatically. Like every non-English locale
+  here it is a contribution rather than a reviewed translation, so the wording is worth a
+  native check before it is advertised.
+
+### Changed
+
+- **Partial locale catalogues are allowed, so a language can be translated in stages.** A
+  locale file no longer has to contain every English key before it can merge: a missing key
+  falls back to English at lookup time (`Locale.T`). This was previously blocked by
+  `TestAllLocalesHaveTheSameKeys`, which asserted exact set equality in both directions, so a
+  half-finished locale was unmergeable and a volunteer had to produce all 169 strings before
+  contributing anything. That is the practical reason community translations stall.
+  A locale is now offered to visitors - language switcher, `Accept-Language` matching and the
+  public API payload - only at or above `MinCoverage` (80% of the English keys), so nobody is
+  served a mostly-English booking page by accident. Below the floor `?lang=<code>` still
+  resolves, so whoever is translating it can check their work, and startup logs which locales
+  are withheld and why. The unknown-key check survives as `TestLocalesHaveNoUnknownKeys`,
+  since a key English does not have is always a typo, and the floor is pinned by
+  `TestOfferedLocalesMeetCoverageFloor`. No shipped locale changes: all 11 are complete and
+  remain offered.
+- **The admin is usable on a phone.** Below the `md` breakpoint the sidebar becomes a drawer
+  with a compact header. Focus moves into the drawer on open and back to the trigger on close,
+  Escape and any navigation close it, `<main>` is inert while it is open, and content scrolls
+  instead of clipping. On 0.13.0 the fixed 224px sidebar left almost nothing of a 390px
+  screen and the wrapper clipped rather than scrolled, so every admin page was unusable at
+  that width.
+- **Documentation for translators.** `docs/i18n-glossary.md` fixes one term per concept per
+  language, including the places where the booker and admin catalogues currently disagree.
+  `CONTRIBUTING.md` explains how to add or extend a language, what the coverage floor means,
+  and what passing tests does not prove. `make i18n-coverage` prints per-language coverage for
+  both catalogues, and CI prints the same table.
+
+### Fixed
+- **Catalogue text is no longer rendered as HTML.** The report-issue dialog used `{@html}` on
+  a catalogue string, which contradicted the catalogue's own rule and left a path where a
+  future locale file could put markup, and therefore script, into an operator's admin session.
+  It now renders the plain string. A new CI check fails if any call site renders catalogue text
+  as HTML, or passes a key that does not exist in the English catalogue, which previously
+  printed the dotted key on screen with every test still green.
+- **SvelteKit 2.70.4**, the 2.x security release.
+
+There are no database migrations in this release.
+
+## [0.13.0] - 2026-11-03
+
+### Added
+- **Greek.** The public surfaces now ship an `el` locale: the booking and manage pages, the
+  embed widget, the booking emails and calendar invite text. Locale resolution is unchanged,
+  so it is chosen from `Accept-Language`, a `?lang=el` override, or the operator's fallback
+  setting, and the switcher lists it automatically. Like every non-English locale here it is
+  a contribution rather than a reviewed translation, so the wording is worth a native check
+  before it is advertised.
+
+### Changed
+- **Dependency maintenance.** Go 1.27.3 build image, `modernc.org/sqlite` 1.61.0,
+  `goose` 3.29.0, `x/crypto` 0.58.0, `x/text`, `x/image`, Svelte 5.57.3, Lucide,
+  shadcn-svelte, Playwright and vitest-browser-svelte, plus the GitHub Actions majors
+  (`setup-go` 7, `cache` 6, `codeql-action` 4, `upload`/`download-artifact` 7/8). No
+  application behaviour changed, and there are no database migrations in this release.
+- **The visual smoke tests run in CI.** They mount components in a real browser and assert
+  computed styles, which is what catches a shadcn `data-state` that lost its variant remap.
+  They were previously a manual step and had been skipped for these dependency bumps.
+- **The release job can be rehearsed without a tag.** A `workflow_dispatch` with
+  `dry_run=true` builds and runs the release steps, then stops before publishing, so a change
+  to the release path is no longer first exercised by a real release.
+
+## [0.12.0] - 2026-10-30
+
+### Fixed
+- **Microsoft calendars stop treating free and cancelled entries as busy.** Outlook's calendar
+  view lists entries that leave the owner available: reminders, all-day holidays from
+  subscribed calendars, cancelled meetings still on the calendar, and invitations that were
+  declined. Calnode counted all of them, so a single all-day "free" entry could block a
+  collective's whole day. None of those block now; tentative, busy, out-of-office and
+  working-elsewhere still do, which matches Outlook's own scheduling assistant.
+- **The notetaker enqueues jobs again.** Migration 00065 replaced the jobs table's full unique
+  index with a partial one over live jobs, and SQLite only accepts a partial index as an
+  upsert target when the `ON CONFLICT` clause repeats its predicate. The bare target matched
+  no constraint, so every transcribe and summarize enqueue failed. A pending duplicate is
+  still pulled forward to run now, a running job is left alone rather than run twice, and a
+  finished one starts a fresh run.
+- **Slots align to the host's wall clock, not the UTC epoch.** In a timezone offset by half an
+  hour or 45 minutes, hourly slots started at :30 or :45 local, so a 09:00-17:00 day never
+  offered 09:00; intervals that do not divide a day also drifted from day to day. Alignment
+  now counts from local midnight on the lead host's clock, on one shared clock because
+  collective and round-robin routing joins hosts on identical instants, and wall-clock
+  arithmetic keeps the grid stable across DST changes.
+- **A slow mail server no longer drops other hosts' calendar events or the webhook.**
+  Post-booking work shared a single 30-second deadline, so a stalled SMTP server could spend
+  it before the remaining hosts were handled. Reminders are queued first because they are
+  durable and need no calendar, the calendar phase has its own budget, the webhook is
+  enqueued after it on an uncancelled context so it still carries the minted link, and email
+  runs under a separate budget.
+- **Booking checks host calendars concurrently.** Hosts were read in sequence, so the budget
+  covered one provider round trip per host and a multi-host event could fail with a calendar
+  availability error. Checks now run concurrently and remain all-or-nothing, because a
+  partial union would read an unchecked provider's meetings as free time.
+- **Reassigning a booking moves the primary seat atomically.** The new host could end up with
+  two seats on the same booking. The seat now moves in the same transaction as `host_id`, a
+  legacy booking without a seat gets one, and reassigning onto an existing co-host returns
+  409 instead of creating a duplicate.
+- **Mail sent over SMTP carries `Date` and `Message-ID`.** Messages went out with only
+  `From`, `To` and `Subject`. RFC 5322 requires an origination date on every message and
+  expects a message identifier; some relays add what is missing, but not all do, and
+  receiving servers and spam filters score mail without them as suspicious — so
+  confirmations and reminders could land in spam. The identifier's domain comes from the
+  configured sender address, falling back to the SMTP host when that address is unset or
+  unusable. The Resend transport was unaffected; it sets both headers itself.
 - **A plain `docker run` no longer loses stored credentials on restart.** The documented
   first install starts Calnode with no `CALNODE_ENCRYPTION_KEY`. With `BASE_URL` on
   `http://`, the vault treated that as development mode and generated an ephemeral data key,
@@ -63,12 +456,43 @@ exact tag (`ghcr.io/calnode/calnode:0.1.0`) if you need stability between upgrad
   no key file.
 
 ### Added
+- **Admins can manage every event type, not just their own.** Until now only an event
+  type's owner could edit or delete it; admins and the instance owner got the same
+  read-only view as an assigned host. A shared round-robin event type owned by a shared
+  account could only be changed by signing in as that account. Admins now get an
+  *All event types* view (`GET /v1/event-types?scope=all`, ignored for members, like
+  bookings' `scope=all`) with an Owner column, and can edit, duplicate and delete any
+  event type, including its hosts and questions. The event type stays its owner's: the
+  owner does not change, a copy belongs to the same owner, and a Zoom/Teams/Meet location
+  without a link is still checked against the owner's connected accounts, not the
+  admin's. Members and hosts see exactly what they did before. Event types in API
+  responses gain `can_edit` and `owner_id`; `owned` keeps its meaning (the caller is the
+  owner). Changes an admin makes to someone else's event type are logged.
 - **The published arm64 image is now exercised on native hardware on every PR and every
   publish.** A new `arm64-smoke` job runs on an ARM runner, asserts the image and the
   container really are `aarch64`, checks the app serves over HTTP, and — the part that
   matters for this release — verifies the key file is persisted and that a restart unwraps
   the existing data key rather than generating a new one. On a publish it pulls the exact
   digest the build job produced, so it cannot pass against a stale tag.
+- **Calendar invites can be left to your own system.** *Calendar invite → Sent by* gains a
+  third choice, *Your own system*. Hosts still get the meeting, with its Meet/Teams link, on their
+  own calendar, but the booker is not a guest there, so their calendar provider sends no
+  invite, and Calnode attaches none to its emails. For setups that send their own
+  confirmation and invite. It needs no email setup; if email is set up, the booker's
+  confirmation, reschedule and cancellation emails still go out, without an invite.
+  Existing bookings keep the way they were invited.
+- **Bookings say how their invite was sent.** The booking JSON (`GET /v1/bookings`,
+  `GET /v1/bookings/{id}` and the MCP tools) now includes `invite_delivery` (`calendar`,
+  `calnode` or `none`), and webhooks can add it as a payload field. It is not in the
+  default field set, so existing webhooks are unchanged.
+
+### Upgrade notes
+- **Back up before upgrading.** This release adds migration `00071`, which rebuilds the
+  `invite_delivery` column on `bookings` and `event_types` because SQLite cannot alter a
+  `CHECK` constraint in place. It is a table rewrite: milliseconds at ordinary data sizes
+  (18ms against a small production database), but take a restore point first. The down
+  migration maps `none` to `calnode`, so lowering the version after using the new mode is
+  lossy for that value.
 
 ## [0.11.2] - 2026-10-28
 

@@ -1,9 +1,13 @@
 import { describe, test, expect, afterEach } from 'vitest';
 import { render, cleanup } from 'vitest-browser-svelte';
 import { today, getLocalTimeZone } from '@internationalized/date';
+import { get } from 'svelte/store';
+import { prefs } from '$lib/prefs';
+import { localeTag } from '$lib/i18n';
 import Switch from '$lib/components/ui/switch/switch.svelte';
 import Checkbox from '$lib/components/ui/checkbox/checkbox.svelte';
 import Calendar from '$lib/components/ui/calendar/calendar.svelte';
+import DatePicker from '$lib/components/ui/date-picker/date-picker.svelte';
 
 // Resolve a CSS value (e.g. `var(--primary)`) to the browser's computed color
 // string, so comparisons are exact and color-space-agnostic (same engine, same
@@ -69,5 +73,30 @@ describe('shadcn component state styling', () => {
 		const selected = container.querySelector('[data-bits-day][data-selected]')!;
 		expect(selected).toBeTruthy();
 		expect(getComputedStyle(selected).backgroundColor).toBe(resolveColor('var(--primary)'));
+	});
+
+	test('Calendar: profile week start and supplied zone are both respected', async () => {
+		const previous = get(prefs);
+		prefs.set({ ...previous, week_start: 0 });
+		try {
+			const browserToday = today(getLocalTimeZone()).toString();
+			const timeZone = ['Pacific/Kiritimati', 'Pacific/Pago_Pago'].find(
+				(zone) => today(zone).toString() !== browserToday
+			)!;
+			const zoneToday = today(timeZone);
+			const { container } = await render(Calendar, { props: { timeZone, value: zoneToday, weekdayFormat: 'short' } });
+			const day = container.querySelector(`[data-bits-day][data-value="${zoneToday}"]`)!;
+			expect(getComputedStyle(day).textDecorationLine).toContain('underline');
+			const sunday = new Intl.DateTimeFormat(localeTag(), { weekday: 'short', timeZone: 'UTC' }).format(new Date('2027-01-03T00:00:00Z'));
+			expect(container.querySelector('thead th')!.textContent?.trim().toLowerCase()).toBe(sunday.slice(0, 2).toLowerCase());
+		} finally {
+			prefs.set(previous);
+		}
+	});
+
+	test('DatePicker: formatting retains the calendar day across time zones', async () => {
+		const { container } = await render(DatePicker, { props: { value: '2027-01-03', timeZone: 'Pacific/Kiritimati' } });
+		const expected = new Intl.DateTimeFormat(localeTag(), { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' }).format(new Date('2027-01-03T00:00:00Z'));
+		expect(container.textContent).toContain(expected);
 	});
 });

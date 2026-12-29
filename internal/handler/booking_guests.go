@@ -181,7 +181,7 @@ func (h *Handler) AddBookingGuest(w http.ResponseWriter, r *http.Request) {
 // the .ics instead - for Google, carrying the event's identity. An invite from both is
 // better than none. Returns "calendar" when the provider sent it, else "email".
 func (h *Handler) inviteNewGuest(ctx context.Context, b *booking.Booking, hosts []assignedHost, g mailer.Invitee) (string, error) {
-	if gc := h.getCal(); gc != nil && b.InviteDelivery != booking.InviteByCalnode {
+	if gc := h.getCal(); gc != nil && !hostEventsGuestless(b.InviteDelivery) {
 		attempted, failed, quiet := false, false, false
 		for _, host := range hosts {
 			if host.InvitedViaOrganizer || host.ExternalEventID == "" {
@@ -214,7 +214,7 @@ func (h *Handler) inviteNewGuest(ctx context.Context, b *booking.Booking, hosts 
 	h.applyInviteDelivery(ctx, &d, b.InviteDelivery, b.HostID)
 	// Calendar mode lands here only when no provider event invited this guest, so the
 	// .ics is their invite.
-	d.AttachICS = true
+	d.AttachICS = b.InviteDelivery != booking.InviteByNone
 	d.ICSSequence = int(b.UpdatedAt.Unix())
 	h.providerEventInvite(ctx, b, hosts).apply(&d)
 	return "email", mailer.SendConfirmationToAttendee(ctx, h.mailer, d.ForGuest(g))

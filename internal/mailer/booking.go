@@ -87,14 +87,36 @@ type BookingData struct {
 	// IsGuest marks a guest's own copy (ForGuest), so the email log can tell it from the
 	// booker's.
 	IsGuest bool
+	// HostAnswers are the attendee's intake answers, listed in the host's new-booking
+	// email when the event type opts in (event_types.answers_in_host_email). Only the
+	// host templates read this field, and the handler sets it only on each host's copy
+	// of the data, so the answers never reach an attendee-facing email or the .ics.
+	HostAnswers []Answer
 	// Locale drives T/Tf and all date/time formatting below — the attendee's stored
 	// booking_attendees.locale at send time, resolved by the caller. nil (the zero
 	// value) falls back to English via locale(). Host-facing sends (SendConfirmationToHost
-	// etc.) explicitly clear this to keep host emails in English regardless of the
-	// attendee's language — see those functions' doc comments. Translation is
-	// attendee-facing only, same "public-facing" scope as book.html/manage.html/embed.js;
-	// host is the operator, out of scope (see internal-docs/i18n-plan.md).
+	// etc.) replace it with HostLocale, so the attendee's language never reaches a host
+	// email; with HostLocale nil those emails are English. Same "public-facing" scope as
+	// book.html/manage.html/embed.js for attendee emails; hosts follow the operator's
+	// language instead.
 	Locale *i18n.Locale
+	// HostLocale is the language of host-facing emails: the operator's configured fallback
+	// language (server_settings.fallback_locale), set by the caller. nil keeps host emails in
+	// English, the previous behaviour.
+	HostLocale *i18n.Locale
+}
+
+// Answer is one intake question with the attendee's answer, as shown to the host.
+type Answer struct {
+	Question string
+	Value    string
+}
+
+// IndentedValue is Value with continuation lines indented to match the first, for
+// the plain-text email, where a multi-line free-text answer would otherwise run into
+// the next question.
+func (a Answer) IndentedValue() string {
+	return strings.ReplaceAll(a.Value, "\n", "\n    ")
 }
 
 // locale returns d.Locale, or English if unset.
@@ -325,11 +347,11 @@ func SendConfirmationToHost(ctx context.Context, m Mailer, d BookingData) error 
 		return nil
 	}
 	d.HideManageLink = true
-	d.Locale = nil // host emails stay English regardless of the attendee's locale — see BookingData.Locale
+	d.Locale = d.HostLocale // the operator's language, never the attendee's — see BookingData.HostLocale
 	d.hostView = true
 	msg := Message{
 		To:      []string{d.HostEmail},
-		Subject: "New booking: " + d.EventTypeName + " with " + d.OrganizerName,
+		Subject: d.Tf("email_host_subject_new", d.EventTypeName, d.OrganizerName),
 		Text:    render(confirmHostTmpl, d),
 		HTML:    renderHTML(htmlConfirmHost, d),
 	}
@@ -387,11 +409,11 @@ func SendCancellationToHost(ctx context.Context, m Mailer, d BookingData) error 
 		return nil
 	}
 	d.HideManageLink = true
-	d.Locale = nil // host emails stay English regardless of the attendee's locale — see BookingData.Locale
+	d.Locale = d.HostLocale // the operator's language, never the attendee's — see BookingData.HostLocale
 	d.hostView = true
 	msg := Message{
 		To:      []string{d.HostEmail},
-		Subject: "Booking cancelled: " + d.EventTypeName + " with " + d.OrganizerName,
+		Subject: d.Tf("email_host_subject_cancelled", d.EventTypeName, d.OrganizerName),
 		Text:    render(cancelHostTmpl, d),
 		HTML:    renderHTML(htmlCancelHost, d),
 	}
@@ -447,11 +469,11 @@ func SendRescheduleToHost(ctx context.Context, m Mailer, d BookingData) error {
 		return nil
 	}
 	d.HideManageLink = true
-	d.Locale = nil // host emails stay English regardless of the attendee's locale — see BookingData.Locale
+	d.Locale = d.HostLocale // the operator's language, never the attendee's — see BookingData.HostLocale
 	d.hostView = true
 	msg := Message{
 		To:      []string{d.HostEmail},
-		Subject: "Booking rescheduled: " + d.EventTypeName + " with " + d.OrganizerName,
+		Subject: d.Tf("email_host_subject_rescheduled", d.EventTypeName, d.OrganizerName),
 		Text:    render(rescheduleHostTmpl, d),
 		HTML:    renderHTML(htmlRescheduleHost, d),
 	}
@@ -570,23 +592,27 @@ var confirmOrgTmpl = template.Must(template.New("confirm-org").Parse(
 {{.BaseURL}}/book/{{.EventTypeSlug}}
 {{end}}{{if .CustomNote}}
 ---
-{{.CustomNote}}
+{{.Note}}
 {{end}}
 — {{.Brand}}
 `))
 
 var confirmHostTmpl = template.Must(template.New("confirm-host").Parse(
-	`Hi {{.HostName}},
+	`{{.Tf "email_greeting" .HostName}}
 
-You have a new booking.
+{{.T "email_host_new_lead"}}
 
-Event:    {{.EventTypeName}}
-With:     {{.OrganizerName}} <{{.OrganizerEmail}}>
-Start:    {{.StartFmt}}
-End:      {{.EndFmt}}{{if .LocationValue}}
-Location: {{.LocationValue}}{{end}}
-
-Booking reference: {{.BookingID}}
+{{.T "email_label_event"}}:    {{.EventTypeName}}
+{{.T "email_label_with"}}:     {{.OrganizerName}} <{{.OrganizerEmail}}>
+{{.T "email_label_start"}}:    {{.StartFmt}}
+{{.T "email_label_end"}}:      {{.EndFmt}}{{if .LocationValue}}
+{{.T "email_label_location"}}: {{.LocationValue}}{{end}}
+{{if .HostAnswers}}
+{{.T "email_label_answers"}}:
+{{range .HostAnswers}}  {{.Question}}
+    {{.IndentedValue}}
+{{end}}{{end}}
+{{.Tf "email_booking_reference" .BookingID}}
 
 — Calnode
 `))
@@ -606,23 +632,23 @@ var cancelOrgTmpl = template.Must(template.New("cancel-org").Parse(
 {{.BaseURL}}/book/{{.EventTypeSlug}}
 {{if .CustomNote}}
 ---
-{{.CustomNote}}
+{{.Note}}
 {{end}}
 — {{.Brand}}
 `))
 
 var cancelHostTmpl = template.Must(template.New("cancel-host").Parse(
-	`Hi {{.HostName}},
+	`{{.Tf "email_greeting" .HostName}}
 
-A booking has been cancelled.
+{{.T "email_host_cancelled_lead"}}
 
-Event:    {{.EventTypeName}}
-With:     {{.OrganizerName}} <{{.OrganizerEmail}}>
-Start:    {{.StartFmt}}
-End:      {{.EndFmt}}{{if .CancellationReason}}
-Reason:   {{.CancellationReason}}{{end}}
+{{.T "email_label_event"}}:    {{.EventTypeName}}
+{{.T "email_label_with"}}:     {{.OrganizerName}} <{{.OrganizerEmail}}>
+{{.T "email_label_start"}}:    {{.StartFmt}}
+{{.T "email_label_end"}}:      {{.EndFmt}}{{if .CancellationReason}}
+{{.T "email_label_reason"}}:   {{.CancellationReason}}{{end}}
 
-Booking reference: {{.BookingID}}
+{{.Tf "email_booking_reference" .BookingID}}
 
 — Calnode
 `))
@@ -649,24 +675,24 @@ var rescheduleOrgTmpl = template.Must(template.New("reschedule-org").Parse(
 {{.ManageURL}}
 {{end}}{{if .CustomNote}}
 ---
-{{.CustomNote}}
+{{.Note}}
 {{end}}
 — {{.Brand}}
 `))
 
 var rescheduleHostTmpl = template.Must(template.New("reschedule-host").Parse(
-	`Hi {{.HostName}},
+	`{{.Tf "email_greeting" .HostName}}
 
-A booking has been rescheduled.
+{{.T "email_host_rescheduled_lead"}}
 
-Event:    {{.EventTypeName}}
-With:     {{.OrganizerName}} <{{.OrganizerEmail}}>
-Was:      {{.PreviousStartFmt}}
-Now:      {{.StartFmt}}
-End:      {{.EndFmt}}{{if .LocationValue}}
-Location: {{.LocationValue}}{{end}}
+{{.T "email_label_event"}}:    {{.EventTypeName}}
+{{.T "email_label_with"}}:     {{.OrganizerName}} <{{.OrganizerEmail}}>
+{{.T "email_label_was"}}:      {{.PreviousStartFmt}}
+{{.T "email_label_now"}}:      {{.StartFmt}}
+{{.T "email_label_end"}}:      {{.EndFmt}}{{if .LocationValue}}
+{{.T "email_label_location"}}: {{.LocationValue}}{{end}}
 
-Booking reference: {{.BookingID}}
+{{.Tf "email_booking_reference" .BookingID}}
 
 — Calnode
 `))
@@ -692,7 +718,7 @@ var reminderOrgTmpl = template.Must(template.New("reminder-org").Parse(
 {{.ManageURL}}
 {{end}}{{if .CustomNote}}
 ---
-{{.CustomNote}}
+{{.Note}}
 {{end}}
 — {{.Brand}}
 `))

@@ -72,6 +72,30 @@ func onlineMeetingLocation(locType string) bool {
 	return locType == "google_meet" || locType == "teams"
 }
 
+// offersPhoneChoice reports whether an event type with allow_phone_call can let the
+// attendee pick a phone call instead: any location that is an online meeting, whether
+// the link is minted per booking or is a fixed URL (a self-hosted Jitsi room, say).
+func offersPhoneChoice(locType string) bool {
+	switch locType {
+	case "google_meet", "teams", "zoom", "livekit", "link", "custom_video":
+		return true
+	}
+	return false
+}
+
+// phoneOutboundLocation is the event-type location where the host calls the attendee.
+// It exists only on the event type: every booking on it requires the attendee's number
+// and is stored as location_type "phone" with "tel:<number>", the same shape as the
+// allow_phone_call path, so everything downstream of the booking treats it as a phone call.
+const phoneOutboundLocation = "phone_outbound"
+
+// The values of a booking request's optional location_choice, the attendee's explicit
+// pick between the online meeting and a phone call on an allow_phone_call event type.
+const (
+	locationChoiceVideo = "video"
+	locationChoicePhone = "phone"
+)
+
 // providerMintsPlatform reports whether a connected calendar provider can natively
 // auto-generate the meeting link for the given online location type: Google Meet
 // only from a Google calendar, Microsoft Teams only from a Microsoft calendar. When
@@ -161,6 +185,49 @@ func validPhone(v string) bool {
 	return digits >= 6
 }
 
+// roomPlaceholderSample stands in for the generated token while a URL template is
+// being validated, so the placeholder never has to pass as part of a real URL.
+const roomPlaceholderSample = "0000000000000000"
+
+// checkRoomPlaceholder validates the use of booking.RoomPlaceholder in a location value
+// and returns the value to run the normal URL checks on. Without the placeholder the
+// value comes back unchanged. With it: only the generic video-link types accept it
+// (Zoom, Meet, Teams and LiveKit mint their own rooms), and only in the URL path, never
+// the scheme, host, userinfo, query or fragment, so a template cannot redirect a booking
+// to a different host.
+func checkRoomPlaceholder(locType, link string) (string, error) {
+	if !booking.HasRoomPlaceholder(link) {
+		return link, nil
+	}
+	if !booking.RoomPlaceholderLocation(locType) {
+		return "", fmt.Errorf("%s can only be used in a Video link URL", booking.RoomPlaceholder)
+	}
+	if !placeholderOnlyInPath(link) {
+		return "", fmt.Errorf("%s can only be used in the path of the URL, not in the host, query or fragment", booking.RoomPlaceholder)
+	}
+	return strings.ReplaceAll(link, booking.RoomPlaceholder, roomPlaceholderSample), nil
+}
+
+// placeholderOnlyInPath reports whether every booking.RoomPlaceholder in raw sits in the
+// path component of a scheme://authority/path URL.
+func placeholderOnlyInPath(raw string) bool {
+	i := strings.Index(raw, "://")
+	if i < 0 {
+		return false
+	}
+	rest := raw[i+len("://"):]
+	// Everything before the first "/", "?" or "#" is the authority (userinfo + host + port).
+	end := strings.IndexAny(rest, "/?#")
+	if end < 0 || strings.Contains(rest[:end], booking.RoomPlaceholder) {
+		return false
+	}
+	// A "?" or "#" ends the path; the placeholder must not appear after it.
+	if q := strings.IndexAny(rest[end:], "?#"); q >= 0 && strings.Contains(rest[end+q:], booking.RoomPlaceholder) {
+		return false
+	}
+	return true
+}
+
 // validateLocation enforces that an event type's location carries usable join info:
 // Teams/Meet need an auto-capable connected calendar or a valid manual link;
 // Zoom/Video link need a valid https URL; Phone needs a phone number. In-person and
@@ -169,6 +236,13 @@ func (h *Handler) validateLocation(ctx context.Context, ownerID, locType string,
 	link := ""
 	if locValue != nil {
 		link = strings.TrimSpace(*locValue)
+	}
+	// A "[random]" placeholder is only meaningful (and only allowed) in a Video link
+	// URL, and only in its path. From here on `link` is the URL with the placeholder
+	// swapped for a sample token, so the ordinary https/host checks see a real URL.
+	link, err := checkRoomPlaceholder(locType, link)
+	if err != nil {
+		return err
 	}
 	switch locType {
 	case "teams", "google_meet":
@@ -207,7 +281,7 @@ func (h *Handler) validateLocation(ctx context.Context, ownerID, locType string,
 				return nil
 			}
 		}
-		return fmt.Errorf("connect your Zoom account to auto-generate meeting links, or enter a Zoom link")
+		return fmt.Errorf("connect the event type owner's Zoom account to auto-generate meeting links, or enter a Zoom link")
 	case "livekit":
 		// Built-in video: the room is always minted server-side per booking, so there's no
 		// manual link (that's what the "Video link" type is for). LiveKit must be configured.
@@ -224,6 +298,9 @@ func (h *Handler) validateLocation(ctx context.Context, ownerID, locType string,
 		if !validPhone(link) {
 			return fmt.Errorf("enter a valid phone number")
 		}
+		return nil
+	case phoneOutboundLocation:
+		// The attendee supplies the number at booking time; the event type needs none.
 		return nil
 	default: // in_person and anything else: no value requirement
 		return nil
@@ -317,40 +394,27 @@ func withinBookingWindow(et *bookableEventType, startAt time.Time) bool {
 	return !startAt.Before(now.Add(time.Duration(et.MinNoticeMinutes)*time.Minute)) && !startAt.After(maxFuture)
 }
 
-// validateRescheduleTime checks a reschedule's NEW time the way a new booking is
-// checked: min-notice and max-future, then hostConflicts for every mandatory seat of
-// the booking (booking.Service.MandatorySeats - its own hosts, not the event type's
-// current roster; an optional host never blocks a move), excluding the booking itself.
-// Returns errSlotUnavailable, errCalendarUnavailable (a host's calendar could not be
-// read), or a wrapped internal error.
-//
-// Deliberately does NOT go through loadBookableEventType (its is_active/is_public gate is
-// about NEW bookability, not about whether an EXISTING booking may still be moved — an
-// operator unpublishing an event type shouldn't strand already-booked attendees).
-func (h *Handler) validateRescheduleTime(ctx context.Context, b *booking.Booking, newStart, newEnd time.Time) error {
-	var et bookableEventType
+// errStartInPast is not a refusal skip_availability can waive.
+var errStartInPast = errors.New("the start time is in the past; skip_availability does not lift that, and nothing was booked or changed")
+
+func startInPast(startAt time.Time) bool { return startAt.Before(bookingNow().UTC()) }
+
+// validateRescheduleTime applies the same window and host checks as creation to every
+// mandatory seat of this booking. An optional host never blocks the move and the
+// event type's current roster or visibility cannot strand an existing booking.
+func (h *Handler) validateRescheduleTime(ctx context.Context, b *booking.Booking, newStart, newEnd time.Time, skipAvailability bool) (bool, error) {
+	et := bookableEventType{ID: b.EventTypeID, RoutingMode: "fixed"}
 	if err := h.db.QueryRowContext(ctx,
 		`SELECT min_notice_minutes, max_future_days FROM event_types WHERE id = ?`, b.EventTypeID).
 		Scan(&et.MinNoticeMinutes, &et.MaxFutureDays); err != nil {
-		return fmt.Errorf("load event type constraints: %w", err)
-	}
-	if !withinBookingWindow(&et, newStart) {
-		return errSlotUnavailable
+		return false, fmt.Errorf("load event type constraints: %w", err)
 	}
 	seats, err := h.bookingSvc.MandatorySeats(ctx, b)
 	if err != nil {
-		return fmt.Errorf("load booking hosts: %w", err)
+		return false, fmt.Errorf("load booking hosts: %w", err)
 	}
-	conflicts, err := h.hostConflicts(ctx, b.EventTypeID, seats, newStart, newEnd, b.ID)
-	if err != nil {
-		return fmt.Errorf("check hosts: %w", err)
-	}
-	if _, busy, unchecked := clearHosts(seats, conflicts); busy {
-		return errSlotUnavailable
-	} else if unchecked {
-		return errCalendarUnavailable
-	}
-	return nil
+	selection, err := h.selectBookingHosts(ctx, &et, seats, nil, nil, newStart, newEnd, b.ID, skipAvailability)
+	return selection.overridden && err == nil, err
 }
 
 // hostWithinHours reports whether [startAt, endAt) falls entirely within one of
@@ -388,12 +452,17 @@ var errNoHostAvailable = errors.New("no active host can take this booking")
 // only be booked through the Stripe Checkout flow on the booking page (agents can't pay).
 var errPaymentRequired = errors.New("this event requires payment; please book on the booking page")
 
+// errPhoneRequired is returned by the shared booking core for "we'll call you" event types:
+// the assistant and MCP have no way to collect the attendee's number, and booking without
+// one would leave the host with nobody to call.
+var errPhoneRequired = errors.New("this event requires the attendee's phone number; please book on the booking page")
+
 // bookableEventType is the event_types fields the booking-creation and slot-computation
 // paths need. loadBookableEventType is their one shared query — createBookingForSlug,
 // CreateBooking, and computeSlots each used to hand-write their own column subset, which
-// is exactly how the API/MCP/assistant booking path ended up missing the is_public check
+// is exactly how the API/MCP/assistant booking path ended up missing the visibility check
 // the direct booking page (book.go) always had. A future caller now gets both is_active
-// and is_public enforced by construction, not by remembering to add the check.
+// and visibility enforced by construction, not by remembering to add the check.
 type bookableEventType struct {
 	AllowPhoneCall      bool
 	ID                  string
@@ -409,6 +478,7 @@ type bookableEventType struct {
 	BufferAfterMinutes  int
 	MinNoticeMinutes    int
 	MaxFutureDays       int
+	Visibility          Visibility
 	MaxActiveBookings   int
 	PriceCents          int
 	Currency            string
@@ -416,7 +486,7 @@ type bookableEventType struct {
 	// so the page can grey them out. Read by the public slots endpoint only: the MCP
 	// tool and the booking assistant must keep seeing bookable times and nothing else.
 	ShowTakenSlots bool
-	// InviteDelivery is who sends the booker's invite (booking.InviteByCalendar/ByCalnode),
+	// InviteDelivery is who sends the booker's invite (booking.InviteByCalendar/ByCalnode/ByNone),
 	// copied onto each booking at creation.
 	InviteDelivery string
 	// Fork (migration 90001): guest cap. ConferenceOptions (migration 90006) is the stored
@@ -426,7 +496,7 @@ type bookableEventType struct {
 }
 
 // loadBookableEventType loads an event type by slug for the booking-creation/slot paths.
-// Returns errEventTypeNotFound if the slug doesn't exist, is inactive, or isn't public —
+// Returns errEventTypeNotFound if the slug doesn't exist, is inactive, or isn't publicly bookable —
 // bookability is gated identically to the direct booking page (book.go's PublicEventType/
 // BookPage), so an operator who unpublishes an event type stops it from being bookable
 // everywhere, not just hidden from its own page.
@@ -439,26 +509,28 @@ func (h *Handler) loadBookableEventType(ctx context.Context, slug string) (*book
 }
 
 // queryBookableEventType loads the event type matching where (a fixed column predicate
-// with one placeholder) and reports its active/public flags, which only callers that
+// with one placeholder) and reports its active and publicly bookable flags, which only callers that
 // make NEW bookings gate on.
 func (h *Handler) queryBookableEventType(ctx context.Context, where string, arg any) (et *bookableEventType, active, public bool, err error) {
 	et = &bookableEventType{}
+	var visibilityRaw string
 	err = h.db.QueryRowContext(ctx, `
 		SELECT id, user_id, name, duration_minutes, slot_interval_minutes,
 		       location_type, location_value, allow_phone_call, routing_mode, rr_strategy,
 		       buffer_before_minutes, buffer_after_minutes, min_notice_minutes, max_future_days,
-		       is_active, is_public, show_taken_slots, max_active_bookings, price_cents, currency,
+		       is_active, visibility, show_taken_slots, max_active_bookings, price_cents, currency,
 		       invite_delivery, max_guests, conference_options
 		FROM event_types WHERE `+where, arg). // #nosec G202 -- where is a literal column predicate from its callers; the value is bound
 		Scan(&et.ID, &et.UserID, &et.Name, &et.DurationMinutes, &et.SlotIntervalMinutes,
 			&et.LocationType, &et.LocationValue, &et.AllowPhoneCall, &et.RoutingMode, &et.RRStrategy,
 			&et.BufferBeforeMinutes, &et.BufferAfterMinutes, &et.MinNoticeMinutes, &et.MaxFutureDays,
-			&active, &public, &et.ShowTakenSlots, &et.MaxActiveBookings, &et.PriceCents, &et.Currency,
+			&active, &visibilityRaw, &et.ShowTakenSlots, &et.MaxActiveBookings, &et.PriceCents, &et.Currency,
 			&et.InviteDelivery, &et.MaxGuests, &et.ConferenceOptions)
 	if err != nil {
 		return nil, false, false, err
 	}
-	return et, active, public, nil
+	et.Visibility = parseVisibility(visibilityRaw)
+	return et, active, et.Visibility.Bookable(false), nil
 }
 
 // createBookingForSlug is the shared public booking-creation path for one event-type slug:
@@ -468,7 +540,15 @@ func (h *Handler) queryBookableEventType(ctx context.Context, where string, arg 
 // no parallel code path. Errors are raw (errEventTypeNotFound, *answerError,
 // booking.ErrDoubleBooked, booking.ErrBookingLimitReached, errNoHostAvailable) for callers to
 // map to their own protocol.
-func (h *Handler) createBookingForSlug(ctx context.Context, slug string, startAt time.Time, organizer booking.Attendee, rawAnswers []booking.Answer) (*booking.Booking, error) {
+//
+// overrideBy is the availability override (#270): the id of the owner or admin who may
+// book outside normal availability, or "" for none, which is what the assistant always
+// passes. The flag and the actor are deliberately one value, so the rules cannot be
+// waived without the same id reaching the INSERT. It is recorded only when it was
+// needed: for a time that is normally bookable the booking takes the ordinary path and
+// the column stays NULL.
+// A start already in the past is refused under it too (errStartInPast).
+func (h *Handler) createBookingForSlug(ctx context.Context, slug string, startAt time.Time, organizer booking.Attendee, rawAnswers []booking.Answer, overrideBy string) (*booking.Booking, error) {
 	// Both callers take the address from something they do not control — an LLM's
 	// extraction from booker chat, or an MCP client's tool arguments — so it is checked
 	// here, once, rather than in each of them. (The REST handler does not come through
@@ -488,6 +568,9 @@ func (h *Handler) createBookingForSlug(ctx context.Context, slug string, startAt
 	if et.PriceCents > 0 {
 		return nil, errPaymentRequired
 	}
+	if et.LocationType == phoneOutboundLocation {
+		return nil, errPhoneRequired
+	}
 	// The attendee's own locale (set by the assistant from the page's resolved language;
 	// empty for MCP callers, which i18n.Get turns into nil → English).
 	answers, err := h.validateAnswersCore(ctx, et.ID, rawAnswers, i18n.Get(organizer.Locale))
@@ -499,20 +582,17 @@ func (h *Handler) createBookingForSlug(ctx context.Context, slug string, startAt
 	if et.LocationValue != nil {
 		locValue = *et.LocationValue
 	}
-	candidates, required, optional, err := h.seatPublicBooking(ctx, et, startAt.UTC(), endAt)
+	selection, err := h.seatPublicBooking(ctx, et, startAt.UTC(), endAt, overrideBy != "")
 	if err != nil {
-		if !errors.Is(err, errSlotUnavailable) && !errors.Is(err, errNoHostAvailable) {
-			h.logger.ErrorContext(ctx, "booking host check failed", "error", err)
-		}
 		return nil, err
 	}
-	b, err := h.bookingSvc.Create(ctx, booking.CreateParams{
+	params := booking.CreateParams{
 		EventTypeID:         et.ID,
-		HostIDs:             candidates,
+		HostIDs:             selection.candidates,
 		RoutingMode:         et.RoutingMode,
 		RRStrategy:          et.RRStrategy,
-		RequiredHosts:       required,
-		OptionalHosts:       optional,
+		RequiredHosts:       selection.required,
+		OptionalHosts:       selection.optional,
 		StartAt:             startAt.UTC(),
 		EndAt:               endAt,
 		LocationValue:       locValue,
@@ -522,7 +602,18 @@ func (h *Handler) createBookingForSlug(ctx context.Context, slug string, startAt
 		MaxActivePerInvitee: et.MaxActiveBookings,
 		MaxBookingsPerHour:  maxBookingsPerEmailPerHour,
 		InviteDelivery:      et.InviteDelivery,
-	})
+	}
+	if selection.overridden {
+		params.AvailabilityOverrideBy = overrideBy
+	}
+	b, err := h.bookingSvc.Create(ctx, params)
+	// Out-of-hours fallback remains subject to the same atomic overlap guard if an
+	// in-hours candidate filled up after the host check.
+	if errors.Is(err, booking.ErrDoubleBooked) && len(selection.fallback) > 0 {
+		params.HostIDs = selection.fallback
+		params.AvailabilityOverrideBy = overrideBy
+		b, err = h.bookingSvc.Create(ctx, params)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -563,6 +654,11 @@ type bookingJSON struct {
 	// ConfirmFailed flags a booking whose initial confirmation email failed after
 	// retry — operator-visible so a lost confirmation can be followed up manually.
 	ConfirmFailed bool `json:"confirm_failed,omitempty"`
+	// InviteDelivery is who sent this booking's calendar invite, fixed when it was made:
+	// "calendar" (the host's calendar invited the booker), "calnode" (Calnode's .ics) or
+	// "none" (nobody; the integration sends its own). Always present, so an integration
+	// can tell whether the booker already holds an invite.
+	InviteDelivery string `json:"invite_delivery" jsonschema:"who sent the booker's calendar invite: calendar (the host's calendar), calnode (Calnode's own email), or none (no invite was sent)"`
 	// RSVPStatus is the booker's answer to a Calnode-sent invite ("accepted", "declined",
 	// "tentative"), absent until one arrives. Admin list views only.
 	RSVPStatus string         `json:"rsvp_status,omitempty"`
@@ -590,6 +686,10 @@ func toBookingJSON(b *booking.Booking) bookingJSON {
 		LocationType:       b.LocationType,
 		CreatedAt:          b.CreatedAt.UTC().Format(time.RFC3339),
 		UpdatedAt:          b.UpdatedAt.UTC().Format(time.RFC3339),
+		InviteDelivery:     b.InviteDelivery,
+	}
+	if j.InviteDelivery == "" {
+		j.InviteDelivery = booking.InviteByCalendar
 	}
 	// Payment fields are omitted for free bookings (payment_status defaults to 'none').
 	if b.PaymentStatus != "" && b.PaymentStatus != "none" {
@@ -651,7 +751,11 @@ func (h *Handler) CreateBooking(w http.ResponseWriter, r *http.Request) {
 		Name          string `json:"name"`
 		Email         string `json:"email"`
 		Phone         string `json:"phone"`
-		Timezone      string `json:"timezone"`
+		// LocationChoice is the attendee's explicit pick on an online event type with
+		// allow_phone_call: "video" or "phone" (#263). Optional: without it, the number
+		// alone decides, as it always has (API clients, MCP, an older embed script).
+		LocationChoice string `json:"location_choice"`
+		Timezone       string `json:"timezone"`
 		// Language is the resolved page locale code (e.g. "es") the client already knows —
 		// sent explicitly rather than re-derived from Accept-Language/cookie server-side,
 		// since the embed widget's cross-origin fetch can't rely on the same-origin
@@ -671,6 +775,10 @@ func (h *Handler) CreateBooking(w http.ResponseWriter, r *http.Request) {
 			QuestionID string `json:"question_id"`
 			Value      string `json:"value"`
 		} `json:"answers"`
+		// Metadata is optional integration data (UTM values, ad click ids) for the
+		// site's own systems. Validated by booking.EncodeMetadata; reaches webhooks that
+		// select it and nothing the attendee sees.
+		Metadata json.RawMessage `json:"metadata"`
 	}
 	if err := json.Unmarshal(rawBody, &req); err != nil {
 		h.writeError(w, http.StatusBadRequest, "invalid JSON")
@@ -737,6 +845,11 @@ func (h *Handler) CreateBooking(w http.ResponseWriter, r *http.Request) {
 
 	if req.EventTypeSlug == "" || req.StartAt == "" || req.Name == "" || req.Email == "" {
 		h.writeError(w, http.StatusBadRequest, "event_type_slug, start_at, name, and email are required")
+		return
+	}
+	metadata, err := booking.EncodeMetadata(req.Metadata)
+	if err != nil {
+		h.writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	// Normalise before anything reads req.Email — the hourly throttle, the Stripe
@@ -813,23 +926,72 @@ func (h *Handler) CreateBooking(w http.ResponseWriter, r *http.Request) {
 		locValue = *et.LocationValue
 	}
 	if !applyConferenceChoice(et, strings.TrimSpace(req.Conference), &locValue) {
-		h.writeError(w, http.StatusBadRequest, "conference must be google_meet or teams, and offered by this event type")
+		h.writeError(w, http.StatusBadRequest, "conference must be one of the platforms offered by this event type")
 		return
 	}
 
 	req.Phone = strings.TrimSpace(req.Phone)
-	if req.Phone != "" {
-		if !et.AllowPhoneCall || !onlineMeetingLocation(et.LocationType) || len(req.Phone) > 40 || !validPhone(req.Phone) {
+	req.LocationChoice = strings.TrimSpace(req.LocationChoice)
+	switch {
+	case et.LocationType == phoneOutboundLocation:
+		// The host calls the attendee, so the number is required. A missing or invalid one
+		// is refused, never downgraded to another meeting type. location_choice is ignored:
+		// this type is always a phone call.
+		if req.Phone == "" {
+			h.writeError(w, http.StatusBadRequest, loc.T("err_phone_required"))
+			return
+		}
+		if len(req.Phone) > 40 || !validPhone(req.Phone) {
+			h.writeError(w, http.StatusBadRequest, "invalid telephone number")
+			return
+		}
+		et.LocationType = "phone"
+		locValue = "tel:" + req.Phone
+	case req.LocationChoice != "":
+		if req.LocationChoice != locationChoiceVideo && req.LocationChoice != locationChoicePhone {
+			h.writeError(w, http.StatusBadRequest, `location_choice must be "video" or "phone"`)
+			return
+		}
+		phoneOffered := et.AllowPhoneCall && offersPhoneChoice(et.LocationType)
+		if req.LocationChoice == locationChoiceVideo {
+			// Video stays video: a number sent alongside (typed, then switched back) is
+			// dropped, and the online meeting falls back as it always has, so choosing
+			// video never turns a bookable slot into an error. Off a phone-offering type
+			// it is simply what the booking already is.
+			break
+		}
+		// "phone" where no phone call is offered is an impossible request, not a legacy
+		// one: refuse it rather than quietly booking the video call the attendee declined.
+		if !phoneOffered {
+			h.writeError(w, http.StatusBadRequest, "this event type does not offer a phone call")
+			return
+		}
+		// The attendee chose a phone call: a missing or invalid number is refused, never
+		// downgraded to the online meeting.
+		if req.Phone == "" {
+			h.writeError(w, http.StatusBadRequest, loc.T("err_phone_required"))
+			return
+		}
+		if len(req.Phone) > 40 || !validPhone(req.Phone) {
+			h.writeError(w, http.StatusBadRequest, "invalid telephone number")
+			return
+		}
+		et.LocationType = "phone"
+		locValue = "tel:" + req.Phone
+	case req.Phone != "":
+		// No location_choice: the number alone means a phone call, its absence the online
+		// meeting. Kept for API clients, MCP and cached copies of the embed script.
+		if !et.AllowPhoneCall || !offersPhoneChoice(et.LocationType) || len(req.Phone) > 40 || !validPhone(req.Phone) {
 			h.writeError(w, http.StatusBadRequest, "invalid telephone number")
 			return
 		}
 		et.LocationType = "phone"
 		locValue = "tel:" + req.Phone
 	}
-	candidates, required, optional, err := h.seatPublicBooking(r.Context(), et, startAt.UTC(), endAt)
+	selection, err := h.seatPublicBooking(r.Context(), et, startAt.UTC(), endAt, false)
 	if err != nil {
 		switch {
-		case errors.Is(err, errSlotUnavailable), errors.Is(err, errNoHostAvailable):
+		case errors.Is(err, errSlotUnavailable), errors.Is(err, errNoHostAvailable), errors.Is(err, booking.ErrDoubleBooked):
 			h.writeError(w, http.StatusConflict, "this slot is no longer available; please select another time")
 		case errors.Is(err, errCalendarUnavailable):
 			h.logger.ErrorContext(r.Context(), "booking calendar check failed", "error", err)
@@ -842,11 +1004,11 @@ func (h *Handler) CreateBooking(w http.ResponseWriter, r *http.Request) {
 	}
 	b, err := h.bookingSvc.Create(r.Context(), booking.CreateParams{
 		EventTypeID:   et.ID,
-		HostIDs:       candidates,
+		HostIDs:       selection.candidates,
 		RoutingMode:   et.RoutingMode,
 		RRStrategy:    et.RRStrategy,
-		RequiredHosts: required,
-		OptionalHosts: optional,
+		RequiredHosts: selection.required,
+		OptionalHosts: selection.optional,
 		StartAt:       startAt.UTC(),
 		EndAt:         endAt,
 		LocationValue: locValue,
@@ -862,6 +1024,7 @@ func (h *Handler) CreateBooking(w http.ResponseWriter, r *http.Request) {
 		MaxActivePerInvitee: et.MaxActiveBookings,
 		MaxBookingsPerHour:  maxBookingsPerEmailPerHour,
 		InviteDelivery:      et.InviteDelivery,
+		Metadata:            metadata,
 	})
 	if err != nil {
 		if errors.Is(err, booking.ErrDoubleBooked) {
@@ -893,15 +1056,15 @@ func (h *Handler) CreateBooking(w http.ResponseWriter, r *http.Request) {
 	// send the booker to Stripe Checkout and DEFER all confirmation side-effects until the
 	// webhook marks the payment paid. Free event types fall through to the normal path.
 	if et.PriceCents > 0 {
-		sc := h.getStripe()
-		if sc == nil {
+		provider := h.getPaymentProvider()
+		if provider == nil {
 			// The price gate requires Stripe at save time, but never strand a charge:
 			// release the hold and tell the booker payments are unavailable.
 			_ = h.bookingSvc.CancelByID(r.Context(), b.ID, "payments unavailable")
 			h.writeError(w, http.StatusServiceUnavailable, "payments are temporarily unavailable")
 			return
 		}
-		checkoutURL, err := h.startBookingCheckout(r.Context(), sc, b.ID, et.PriceCents, et.Currency, et.Name, req.EventTypeSlug, req.Email)
+		checkoutURL, err := h.startBookingCheckout(r.Context(), provider, b.ID, et.PriceCents, et.Currency, et.Name, req.EventTypeSlug, req.Email)
 		if err != nil {
 			h.logger.ErrorContext(r.Context(), "create booking: start checkout", "error", err, "booking_id", b.ID)
 			_ = h.bookingSvc.CancelByID(r.Context(), b.ID, "checkout failed")
@@ -992,7 +1155,8 @@ func (h *Handler) hostPrefsOrDefault(ctx context.Context, bookingID, userID stri
 
 // hostBookingData returns a per-host copy of base with the fields every host
 // notification email needs filled in: the host's own name/email (so "with <name>"
-// reads correctly), the host's own invite (applyHostInvite), and the ICS sequence number.
+// reads correctly), the host's own invite and operator language (applyHostInvite), and the
+// ICS sequence number.
 func (h *Handler) hostBookingData(ctx context.Context, base mailer.BookingData, host assignedHost, inviteMode string, updatedAt time.Time) mailer.BookingData {
 	hd := base
 	hd.HostName, hd.HostEmail, hd.HostTimezone = host.Name, host.Email, host.IANATimezone
@@ -1022,6 +1186,12 @@ func (h *Handler) mintMeetingLink(ctx context.Context, b *booking.Booking, in bo
 	// Seed the propagated location with the organizer's manual link when we won't
 	// auto-generate, so the calendar events and emails still carry a join link.
 	if onlineMeetingLocation(in.LocationType) && !autoGenMeet {
+		meetURL = b.LocationValue
+	}
+	// A fixed video link or a street address is the location as it stands: nothing is
+	// minted, and without this the host's calendar event had an empty location.
+	switch in.LocationType {
+	case "link", "custom_video", "in_person":
 		meetURL = b.LocationValue
 	}
 	// Zoom is an independent meeting-link provider (not tied to the host's calendar): for a
@@ -1146,7 +1316,7 @@ func (h *Handler) createHostEvents(ctx context.Context, b *booking.Booking, in b
 		return false, false
 	}
 	addMeet := meeting.hostID != ""
-	calendarMode := b.InviteDelivery != booking.InviteByCalnode
+	calendarMode := !hostEventsGuestless(b.InviteDelivery)
 
 	// write creates one seat's event, records it, and captures a minted link.
 	write := func(host assignedHost, via string, p calendar.CreateEventParams) {
@@ -1296,11 +1466,65 @@ func (h *Handler) hasDestination(ctx context.Context, gc *calendar.Service, user
 	return ok
 }
 
+// hostEmailAnswers returns the booking's intake answers for the host's new-booking
+// email, or nil when the event type has not opted in (answers_in_host_email, #264).
+// Unanswered optional questions are left out. Errors are logged and yield nil: a
+// missing answers block must not hold up the confirmation itself.
+func (h *Handler) hostEmailAnswers(ctx context.Context, eventTypeID, bookingID string) []mailer.Answer {
+	var optedIn bool
+	if err := h.db.QueryRowContext(ctx,
+		`SELECT answers_in_host_email FROM event_types WHERE id = ?`, eventTypeID).Scan(&optedIn); err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			h.logger.Error("host email answers: load opt-in", "error", err, "booking_id", bookingID)
+		}
+		return nil
+	}
+	if !optedIn {
+		return nil
+	}
+	rows, err := h.db.QueryContext(ctx, `
+		SELECT q.label, q.type, a.value
+		FROM booking_answers a
+		JOIN event_type_questions q ON q.id = a.question_id
+		WHERE a.booking_id = ? AND a.value != ''
+		ORDER BY q.position, q.id`, bookingID)
+	if err != nil {
+		h.logger.Error("host email answers: query", "error", err, "booking_id", bookingID)
+		return nil
+	}
+	defer rows.Close()
+	var answers []mailer.Answer
+	for rows.Next() {
+		var a mailer.Answer
+		var typ string
+		if err := rows.Scan(&a.Question, &typ, &a.Value); err != nil {
+			h.logger.Error("host email answers: scan", "error", err, "booking_id", bookingID)
+			return nil
+		}
+		// A checkbox reads as Yes/No, as in the admin booking view: older rows hold
+		// whatever the surface sent ("Yes", "1", "on"), and a consent box must never read
+		// as the opposite of what the guest ticked.
+		if typ == "checkbox" {
+			if checkboxTicked(a.Value) {
+				a.Value = "Yes"
+			} else {
+				a.Value = "No"
+			}
+		}
+		answers = append(answers, a)
+	}
+	if err := rows.Err(); err != nil {
+		h.logger.Error("host email answers: rows", "error", err, "booking_id", bookingID)
+		return nil
+	}
+	return answers
+}
+
 // notifyHosts emails each host that has host-booking notifications on. Returns the
 // primary host's notification prefs, for the caller's single attendee-confirmation send,
 // and whether any host email failed. inv is the booking's quiet provider event, if any
 // (see applyHostProviderInvite).
-func (h *Handler) notifyHosts(ctx context.Context, b *booking.Booking, bData mailer.BookingData, hosts []assignedHost, livekitHostURL string, sharedInvite bool, inv *providerInvite) (hostPrefs, bool) {
+func (h *Handler) notifyHosts(ctx context.Context, b *booking.Booking, bData mailer.BookingData, hosts []assignedHost, livekitHostURL string, sharedInvite bool, inv *providerInvite, answers []mailer.Answer) (hostPrefs, bool) {
 	primaryPrefs := allOnPrefs
 	confirmFailed := false
 	for _, host := range hosts {
@@ -1310,6 +1534,7 @@ func (h *Handler) notifyHosts(ctx context.Context, b *booking.Booking, bData mai
 		}
 		if prefs.NotifyHostBooking {
 			hd := h.hostBookingData(ctx, bData, host, b.InviteDelivery, b.UpdatedAt)
+			hd.HostAnswers = answers
 			if livekitHostURL != "" {
 				hd.LocationValue = livekitHostURL // host email gets the controls-enabled link
 			}
@@ -1447,13 +1672,14 @@ func (h *Handler) dispatchBookingConfirmation(b *booking.Booking, in bookingConf
 		hosts = fresh
 	}
 	inv := h.providerEventInvite(mailCtx, b, hosts)
-	primaryPrefs, confirmFailed := h.notifyHosts(mailCtx, b, bData, hosts, livekitHostURL, shared && providerInvites, inv)
+	answers := h.hostEmailAnswers(mailCtx, b.EventTypeID, b.ID)
+	primaryPrefs, confirmFailed := h.notifyHosts(mailCtx, b, bData, hosts, livekitHostURL, shared && providerInvites, inv, answers)
 
 	// Attendee confirmation, once. "With:" names the primary host; gated on the
 	// primary host's notification preference (matches prior behaviour).
 	bData.HostName, bData.HostEmail = primaryHost(hosts).Name, primaryHost(hosts).Email
 	h.applyInviteDelivery(mailCtx, &bData, b.InviteDelivery, b.HostID)
-	if b.InviteDelivery != booking.InviteByCalnode {
+	if !hostEventsGuestless(b.InviteDelivery) {
 		// Keyed on the event actually planned, not the primary's destination: the shared
 		// event may live on another host's calendar.
 		bData.AttachICS = !providerInvites
@@ -1564,6 +1790,35 @@ func (h *Handler) parseBookingListFilter(ctx context.Context, q url.Values, user
 		f.To = f.To.AddDate(0, 0, 1) // "to" names a day, and the whole of it is included
 	}
 
+	// updated_since turns the list into a change feed (booking.ListFilter.UpdatedSince):
+	// every booking changed since then, cancelled ones included, ordered by
+	// (updated_at, id). after_id, the id of the last item processed, makes it an
+	// exact cursor.
+	if v := q.Get("updated_since"); v != "" {
+		t, err := time.Parse(time.RFC3339Nano, v)
+		if err != nil {
+			return f, fmt.Errorf("updated_since must be an RFC 3339 timestamp")
+		}
+		if f.Order == "desc" {
+			return f, fmt.Errorf("updated_since lists oldest change first; order=desc is not supported with it")
+		}
+		// The zero instant (0001-01-01T00:00:00Z, what a client's zero time value formats
+		// as) is a natural "from the beginning" cursor, but a zero UpdatedSince means "no
+		// feed" to booking.ListFilter. Anything before the Unix epoch is clamped to it: no
+		// row can have changed earlier, so the result is the same, and the request stays a
+		// feed with cancelled bookings included.
+		if epoch := time.Unix(0, 0).UTC(); t.Before(epoch) {
+			t = epoch
+		}
+		f.UpdatedSince = t
+	}
+	if v := q.Get("after_id"); v != "" {
+		if f.UpdatedSince.IsZero() {
+			return f, fmt.Errorf("after_id requires updated_since")
+		}
+		f.AfterID = v
+	}
+
 	if v := q.Get("limit"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 1 {
@@ -1605,8 +1860,9 @@ func parseDayStart(s string) (time.Time, error) {
 // ListBookings handles GET /v1/bookings (admin — lists bookings for the current user).
 // Returns bookings enriched with event_type_slug and the organizer attendee.
 //
-// Filters (event_type, host, team, status, when, from, to) and pagination are applied
-// in SQL by booking.List; see parseBookingListFilter for the visibility rule.
+// Filters (event_type, host, team, status, when, from, to, updated_since/after_id) and
+// pagination are applied in SQL by booking.List; see parseBookingListFilter for the
+// visibility rule.
 func (h *Handler) ListBookings(w http.ResponseWriter, r *http.Request) {
 	user, _ := userFromContext(r.Context())
 
@@ -1648,8 +1904,10 @@ func (h *Handler) ListBookings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// total is what the page is paging through: the selected tab, not both. It used to be
-	// both, so "Upcoming (1)" said "1–1 of 30" and Next led to an empty page.
+	// `total` is the size of the set being paged, so it follows the `when` filter.
+	// Counts deliberately ignores it because the tab labels need both sides (#317);
+	// returning the unfiltered Total() here made the Upcoming tab claim 27 rows when
+	// only 2 matched, which enabled Next and sent the page into an empty slice.
 	total := counts.Total()
 	switch f.When {
 	case "upcoming":
@@ -1657,6 +1915,7 @@ func (h *Handler) ListBookings(w http.ResponseWriter, r *http.Request) {
 	case "past":
 		total = counts.Past
 	}
+
 	h.writeJSON(w, http.StatusOK, map[string]any{
 		"items":  items,
 		"total":  total,
@@ -1842,6 +2101,38 @@ func (h *Handler) CancelBooking(w http.ResponseWriter, r *http.Request) {
 	go h.cancelSideEffects(*b) // #nosec G118 -- deliberately its own context.Background(); see cancelSideEffects' doc comment
 }
 
+// DeleteBooking handles DELETE /v1/bookings/{id} (owner/admin only): permanently erases a
+// booking and the personal data stored with it, for an erasure request. No email, no
+// webhook. booking.Service.Delete lists exactly what is removed and what is refused; the
+// refusals come back as 409 with a stable code the admin UI turns into the next step.
+func (h *Handler) DeleteBooking(w http.ResponseWriter, r *http.Request) {
+	user, ok := h.requireAdmin(w, r)
+	if !ok {
+		return
+	}
+	id := r.PathValue("id")
+	err := h.bookingSvc.Delete(r.Context(), id, time.Now().UTC())
+	switch {
+	case err == nil:
+		// Who and which id only: the point of this call is that the person's data is gone.
+		h.logger.InfoContext(r.Context(), "booking deleted on request", "booking_id", id, "by", user.ID)
+		w.WriteHeader(http.StatusNoContent)
+	case errors.Is(err, booking.ErrNotFound):
+		h.writeError(w, http.StatusNotFound, "booking not found")
+	case errors.Is(err, booking.ErrDeleteUpcoming):
+		h.writeError(w, http.StatusConflict, "cancel_first")
+	case errors.Is(err, booking.ErrDeletePaid):
+		h.writeError(w, http.StatusConflict, "paid_booking")
+	case errors.Is(err, booking.ErrDeleteRecordings):
+		h.writeError(w, http.StatusConflict, "recordings_first")
+	case errors.Is(err, booking.ErrDeleteCalendarPending):
+		h.writeError(w, http.StatusConflict, "calendar_pending")
+	default:
+		h.logger.ErrorContext(r.Context(), "delete booking", "error", err, "booking_id", id)
+		h.writeError(w, http.StatusInternalServerError, "internal error")
+	}
+}
+
 // cancelSideEffects removes every assigned host's calendar event, notifies each
 // host, emails the attendee, and fires the webhook for a cancelled booking. Runs
 // in its own context so it can be launched in a goroutine after the response is
@@ -1929,7 +2220,7 @@ func (h *Handler) cancelSideEffects(b booking.Booking) {
 		h.logger.Error("clear invited seats", "error", err, "booking_id", b.ID)
 	}
 	h.applyInviteDelivery(ctx, &d, b.InviteDelivery, b.HostID)
-	if b.InviteDelivery != booking.InviteByCalnode {
+	if !hostEventsGuestless(b.InviteDelivery) {
 		d.AttachICS = !providerInvites
 	}
 	d.ICSSequence = int(b.UpdatedAt.Unix())

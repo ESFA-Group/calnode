@@ -392,3 +392,33 @@ func TestStaffBooking_recordsCreatedBy(t *testing.T) {
 		t.Errorf("public booking created_by = %v; want NULL", *publicBy)
 	}
 }
+
+func TestStaffBooking_phoneOutbound(t *testing.T) {
+	f := newStaffFixture(t)
+	if _, err := f.h.db.Exec(`UPDATE event_types SET location_type = 'phone_outbound', location_value = NULL WHERE id = ?`, f.etID); err != nil {
+		t.Fatal(err)
+	}
+	book := func(phone string) *httptest.ResponseRecorder {
+		return f.as(t, f.owner, f.h.CreateStaffBooking, "POST", "/v1/staff/bookings",
+			fmt.Sprintf(`{"host_ids":[%q],"event_type_id":%q,"start_at":%q,"name":"Guest","email":%q,"phone":%q}`,
+				f.owner.ID, f.etID, f.at("10:00"), inviteBookerEmail, phone), "")
+	}
+	if rec := book(""); rec.Code != http.StatusBadRequest {
+		t.Fatalf("no phone: %d %s; want 400", rec.Code, rec.Body.String())
+	}
+	if rec := book("invalid"); rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid phone: %d %s; want 400", rec.Code, rec.Body.String())
+	}
+	rec := book("+1 555 123 4567")
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("valid phone: %d %s; want 201", rec.Code, rec.Body.String())
+	}
+	var typ, value string
+	if err := f.h.db.QueryRow(`SELECT location_type, location_value FROM bookings WHERE id = ?`, idOf(t, rec)).Scan(&typ, &value); err != nil {
+		t.Fatal(err)
+	}
+	if typ != "phone" || value != "tel:+1 555 123 4567" {
+		t.Fatalf("booking location = %q %q", typ, value)
+	}
+	f.waitFor(t, inviteBookerEmail, 1)
+}

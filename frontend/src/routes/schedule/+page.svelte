@@ -507,6 +507,7 @@
 	 */
 	type Invitee = { name: string; email: string };
 	let cPeople = $state<Invitee[]>([{ name: '', email: '' }]);
+	let cPhone = $state('');
 	let cConference = $state('');
 	let cTitle = $state('');
 	let cSync = $state(true);
@@ -689,6 +690,7 @@
 		cEnd = toInput(end, cTz);
 		cEndManual = dragged;
 		cPeople = [{ name: '', email: '' }];
+		cPhone = '';
 		cTitle = '';
 		cError = '';
 		cMode = 'appointment';
@@ -719,6 +721,7 @@
 			const [main, ...rest] = cPeople.map((p) => ({ name: p.name.trim(), email: p.email.trim() }));
 			if (!main?.name) { cError = "Enter the main contact's name."; return; }
 			if (!EMAIL_RE.test(main.email)) { cError = "Enter a valid email for the main contact."; return; }
+			if (cEventType?.location_type === 'phone_outbound' && !cPhone.trim()) { cError = "Enter the main contact's phone number."; return; }
 			const guests = rest.filter((p) => p.name || p.email);
 			const bad = guests.find((p) => !EMAIL_RE.test(p.email));
 			if (bad) { cError = bad.email ? `"${bad.email}" is not a valid email.` : `Enter an email for ${bad.name}.`; return; }
@@ -735,6 +738,7 @@
 			};
 			if (guests.length) body.guests = guests;
 			if (cShowConference && cConference) body.conference = cConference;
+			if (cEventType?.location_type === 'phone_outbound') body.phone = cPhone.trim();
 		} else {
 			if (!cHostId) { cError = 'Pick a host.'; return; }
 			path = '/v1/unavailable-blocks';
@@ -916,6 +920,7 @@
 		google_meet: 'Google Meet',
 		livekit: 'Calnode Video',
 		phone: 'Phone call',
+		phone_outbound: 'Phone call',
 		link: 'Video link',
 		in_person: 'In person',
 		custom_video: 'Video link'
@@ -1348,6 +1353,13 @@
 						<p class="text-xs text-muted-foreground">The first person gets the confirmation with the reschedule link; everyone is invited.</p>
 					</div>
 				</fieldset>
+
+				{#if cEventType?.location_type === 'phone_outbound'}
+					<div class="space-y-1.5">
+						<Label for="c-phone">Main contact's phone number</Label>
+						<Input id="c-phone" type="tel" autocomplete="tel" bind:value={cPhone} placeholder="+1 555 123 4567" required />
+					</div>
+				{/if}
 
 				{#if cShowConference}
 					<div class="space-y-1.5">

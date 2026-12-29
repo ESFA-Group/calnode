@@ -187,7 +187,7 @@ func (h *Handler) ReassignBooking(w http.ResponseWriter, r *http.Request) {
 			// entry carries its identity. The new event takes that identity over (newer
 			// SEQUENCE), so the invite sent below moves the entry instead of adding one.
 			var oldInv *calendar.EventInvite
-			if extEventID != "" && inviteMode != booking.InviteByCalnode {
+			if extEventID != "" && !hostEventsGuestless(inviteMode) {
 				var err error
 				if oldInv, err = gc.EventInvite(ctx, oldHostID, extCalendarID, extEventID, extProvider); err != nil {
 					h.logger.Error("reassign: read old event invite identity", "error", err, "booking_id", bCopy.ID)
@@ -214,7 +214,7 @@ func (h *Handler) ReassignBooking(w http.ResponseWriter, r *http.Request) {
 				params.ICalUID, params.Sequence = oldInv.UID, oldInv.Sequence+1
 			}
 			newEventID, _, newCalID, newProvider, err := gc.CreateEvent(ctx, newHostID, params)
-			if err == nil && newEventID != "" && inviteMode != booking.InviteByCalnode {
+			if err == nil && newEventID != "" && !hostEventsGuestless(inviteMode) {
 				if inv, ierr := gc.EventInvite(ctx, newHostID, newCalID, newEventID, newProvider); ierr != nil {
 					h.logger.Error("reassign: read new event invite identity", "error", ierr, "booking_id", bCopy.ID)
 				} else if inv != nil {
@@ -252,14 +252,20 @@ func (h *Handler) ReassignBooking(w http.ResponseWriter, r *http.Request) {
 		}
 		// A Calnode-sent invite is re-issued (same UID, newer SEQUENCE) so the booker's
 		// calendar entry follows the change. A calendar-sent one needs nothing here: the
-		// new host's calendar invited the booker when the event was recreated above.
-		if inviteMode == booking.InviteByCalnode {
+		// new host's calendar invited the booker when the event was recreated above, and a
+		// booking with no invite gets none now either (applyInviteDelivery says so).
+		switch inviteMode {
+		case booking.InviteByCalnode:
 			h.applyInviteDelivery(ctx, &d, inviteMode, newHostID)
 			d.ICSSequence = int(time.Now().Unix())
-		} else if newInv != nil {
-			// ...unless that calendar is Google, which emails nobody: send its invite.
-			d.AttachICS = true
-			newInv.apply(&d)
+		case booking.InviteByNone:
+			h.applyInviteDelivery(ctx, &d, inviteMode, newHostID)
+		default:
+			if newInv != nil {
+				// Google emails nobody: send its invite.
+				d.AttachICS = true
+				newInv.apply(&d)
+			}
 		}
 		prefs := h.hostPrefsOrDefault(ctx, bCopy.ID, newHostID)
 		if prefs.NotifyConfirmation {
@@ -274,6 +280,9 @@ func (h *Handler) ReassignBooking(w http.ResponseWriter, r *http.Request) {
 				hd.AttachICS = true // no calendar event was written for them
 			}
 			hd.ICSSequence = int(time.Now().Unix())
+			// The new host is meeting this attendee for the first time, so they get the
+			// same answers the original host's confirmation carried.
+			hd.HostAnswers = h.hostEmailAnswers(ctx, bCopy.EventTypeID, bCopy.ID)
 			if err := mailer.SendConfirmationToHost(ctx, h.mailer, hd); err != nil {
 				h.logger.Error("reassign: email new host", "error", err, "booking_id", bCopy.ID)
 			}

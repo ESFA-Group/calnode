@@ -29,6 +29,7 @@ type questionCopy struct {
 	options  sql.NullString // JSON array for type='select'; NULL otherwise
 	required int
 	position int
+	cc       sql.NullString // default_country_code, type='phone' only
 }
 
 // hostCopy is one host assignment, without its id.
@@ -87,12 +88,14 @@ func (h *Handler) DuplicateEventType(w http.ResponseWriter, r *http.Request) {
 	user, _ := userFromContext(r.Context())
 	srcSlug := r.PathValue("slug")
 
-	// Owner-scoped, like PATCH and DELETE. An assigned host sees an event type
-	// read-only (only the owner can edit), so handing them a copy they could not
-	// then change would be worse than refusing.
-	srcID := h.eventTypeIDForOwner(w, r, srcSlug, user.ID)
+	// Editor-scoped, like PATCH and DELETE: the owner or an admin. An assigned host
+	// sees an event type read-only, so handing them a copy they could not then change
+	// would be worse than refusing. The copy keeps the source's owner (user_id is
+	// copied below), so an admin duplicating someone else's event type makes another
+	// one for that person, not one for themselves.
+	srcID, ownerID := h.eventTypeForEditor(w, r, srcSlug, user)
 	if srcID == "" {
-		return // eventTypeIDForOwner already wrote 404/500
+		return // eventTypeForEditor already wrote 404/500
 	}
 
 	tx, err := h.db.BeginTx(r.Context(), nil)
@@ -138,11 +141,12 @@ func (h *Handler) DuplicateEventType(w http.ResponseWriter, r *http.Request) {
 		  routing_mode, rr_strategy,
 		  buffer_before_minutes, buffer_after_minutes,
 		  min_notice_minutes, max_future_days, max_active_bookings, seat_limit,
-		  is_active, is_public, show_taken_slots, archived_at,
+		  is_active, visibility, show_taken_slots, show_next_available, archived_at,
 		  msg_confirmation, msg_cancellation, msg_reschedule, msg_reminder, msg_greeting,
 		  subj_confirmation, subj_cancellation, subj_reschedule, subj_reminder,
 		  price_cents, currency, invite_delivery, display_order,
-		  max_guests, allow_conference_choice, invite_timezone, conference_options)
+		  max_guests, allow_conference_choice, invite_timezone, conference_options,
+		  answers_in_host_email, redirect_url, redirect_with_booking_id)
 		SELECT
 		  ?, user_id, team_id, ?, name, description,
 		  duration_minutes, slot_interval_minutes,
@@ -150,11 +154,12 @@ func (h *Handler) DuplicateEventType(w http.ResponseWriter, r *http.Request) {
 		  routing_mode, rr_strategy,
 		  buffer_before_minutes, buffer_after_minutes,
 		  min_notice_minutes, max_future_days, max_active_bookings, seat_limit,
-		  0, is_public, show_taken_slots, NULL,
+		  0, visibility, show_taken_slots, show_next_available, NULL,
 		  msg_confirmation, msg_cancellation, msg_reschedule, msg_reminder, msg_greeting,
 		  subj_confirmation, subj_cancellation, subj_reschedule, subj_reminder,
 		  price_cents, currency, invite_delivery, display_order,
-		  max_guests, allow_conference_choice, invite_timezone, conference_options
+		  max_guests, allow_conference_choice, invite_timezone, conference_options,
+		  answers_in_host_email, redirect_url, redirect_with_booking_id
 		FROM event_types WHERE id = ?`, newID, newSlug, srcID); err != nil {
 		h.logger.ErrorContext(r.Context(), "duplicate event type: copy row", "error", err)
 		h.writeError(w, http.StatusInternalServerError, "internal error")
@@ -187,7 +192,8 @@ func (h *Handler) DuplicateEventType(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	et.Owned = true // the copy belongs to the caller, like a freshly created one
+	et.setOwnership(user, ownerID) // the copy belongs to the source's owner
+	h.logForeignEventTypeChange(r.Context(), "duplicate", newID, ownerID, user)
 	h.writeJSON(w, http.StatusCreated, et)
 }
 
@@ -231,14 +237,14 @@ func loadEventTypeChildren(ctx context.Context, tx *sql.Tx, srcID string) (*even
 	var c eventTypeChildren
 
 	qRows, err := tx.QueryContext(ctx, `
-		SELECT label, type, options, required, position
+		SELECT label, type, options, required, position, default_country_code
 		FROM event_type_questions WHERE event_type_id = ? ORDER BY position`, srcID)
 	if err != nil {
 		return nil, err
 	}
 	for qRows.Next() {
 		var q questionCopy
-		if err := qRows.Scan(&q.label, &q.qType, &q.options, &q.required, &q.position); err != nil {
+		if err := qRows.Scan(&q.label, &q.qType, &q.options, &q.required, &q.position, &q.cc); err != nil {
 			qRows.Close() // #nosec G104 -- already returning the scan error; nothing more actionable
 			return nil, err
 		}
@@ -320,9 +326,9 @@ func loadEventTypeChildren(ctx context.Context, tx *sql.Tx, srcID string) (*even
 func insertEventTypeChildren(ctx context.Context, tx *sql.Tx, newID string, c *eventTypeChildren) error {
 	for _, q := range c.questions {
 		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO event_type_questions (id, event_type_id, label, type, options, required, position)
-			VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			uid.New(), newID, q.label, q.qType, q.options, q.required, q.position); err != nil {
+			INSERT INTO event_type_questions (id, event_type_id, label, type, options, required, position, default_country_code)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+			uid.New(), newID, q.label, q.qType, q.options, q.required, q.position, q.cc); err != nil {
 			return fmt.Errorf("copy question: %w", err)
 		}
 	}

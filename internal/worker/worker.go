@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -48,6 +49,22 @@ func (w *Worker) RegisterHandler(typ string, fn func(context.Context, string) er
 // WithHTTPClient overrides the default SSRF-safe HTTP client. Intended for testing only.
 func WithHTTPClient(c *http.Client) func(*Worker) {
 	return func(w *Worker) { w.httpClient = c }
+}
+
+// WithWebhookAllowedCIDRs lets webhook delivery reach these private networks
+// (WEBHOOK_ALLOWED_CIDRS). The dial-time guard stays on for everything else; see
+// netutil.SafeTransportAllowing.
+func WithWebhookAllowedCIDRs(allowed []*net.IPNet) func(*Worker) {
+	return func(w *Worker) {
+		if len(allowed) > 0 {
+			// A new client rather than a mutated one, so a client handed in through
+			// WithHTTPClient is never altered behind its owner's back.
+			w.httpClient = &http.Client{
+				Timeout:   w.httpClient.Timeout,
+				Transport: netutil.SafeTransportAllowing(w.logger, "worker: webhook SSRF block", allowed),
+			}
+		}
+	}
 }
 
 // WithMailer configures the mailer used to send reminder emails.
@@ -120,6 +137,11 @@ func (w *Worker) Poll(ctx context.Context) {
 	if _, err := w.db.ExecContext(ctx,
 		`DELETE FROM sessions WHERE expires_at < ?`, now); err != nil {
 		w.logger.Error("worker: purge expired sessions", "error", err)
+	}
+	// A sign-in that stopped at the two-factor code leaves a short-lived row behind.
+	if _, err := w.db.ExecContext(ctx,
+		`DELETE FROM login_challenges WHERE expires_at < ?`, now); err != nil {
+		w.logger.Error("worker: purge login challenges", "error", err)
 	}
 	// Magic-link tokens are single-use + short-lived; sweep expired/consumed ones.
 	if _, err := w.db.ExecContext(ctx,
@@ -291,7 +313,8 @@ func (w *Worker) processJob(ctx context.Context, typ, payload string) error {
 
 func (w *Worker) sendReminder(ctx context.Context, payload string) error {
 	var p struct {
-		BookingID string `json:"booking_id"`
+		BookingID   string `json:"booking_id"`
+		HoursBefore int    `json:"hours_before"`
 	}
 	if err := json.Unmarshal([]byte(payload), &p); err != nil {
 		return fmt.Errorf("worker: reminder: parse payload: %w", err)
@@ -302,18 +325,18 @@ func (w *Worker) sendReminder(ctx context.Context, payload string) error {
 	// Skip if booking is deleted or no longer confirmed.
 	var d mailer.BookingData
 	d.BookingID = p.BookingID
-	var startAt, endAt, status string
+	var startAt, endAt, status, hostID, createdAt string
 	var locVal, msgReminder, subjReminder sql.NullString
 	var notifyReminder int
 	err := w.db.QueryRowContext(ctx, `
-		SELECT b.status, b.start_at, b.end_at, b.location_value,
+		SELECT b.status, b.start_at, b.end_at, b.location_value, b.host_id, b.created_at,
 		       et.name, et.slug, et.msg_reminder, et.subj_reminder,
 		       u.name, u.email, COALESCE(u.notify_reminder, 1)
 		FROM bookings b
 		JOIN event_types et ON et.id = b.event_type_id
 		JOIN users u ON u.id = b.host_id
 		WHERE b.id = ?`, p.BookingID).
-		Scan(&status, &startAt, &endAt, &locVal,
+		Scan(&status, &startAt, &endAt, &locVal, &hostID, &createdAt,
 			&d.EventTypeName, &d.EventTypeSlug, &msgReminder, &subjReminder,
 			&d.HostName, &d.HostEmail, &notifyReminder)
 	if err == sql.ErrNoRows {
@@ -371,6 +394,10 @@ func (w *Worker) sendReminder(ctx context.Context, payload string) error {
 	// starts over with nobody reminded yet, instead of sending the guests and hosts theirs
 	// twice. Later failures are logged (and land in the email log and its alerts).
 	if notifyReminder != 0 { // the primary host's "Reminder emails" (to attendees) switch
+		if err := w.enqueueReminderWebhook(ctx, p.BookingID, p.HoursBefore, hostID, status, createdAt, d); err != nil {
+			return err
+		}
+
 		// Only a hash of the booking-time manage token is stored, so issue a fresh one.
 		if tok, err := booking.New(w.db).IssueManageToken(ctx, p.BookingID); err != nil {
 			w.logger.Error("worker: reminder: issue manage token", "error", err, "booking_id", p.BookingID)
@@ -453,6 +480,37 @@ func (w *Worker) reminderHosts(ctx context.Context, bookingID string) ([]reminde
 		out = append(out, h)
 	}
 	return out, rows.Err()
+}
+
+// enqueueReminderWebhook raises booking.reminder for the reminder being sent. It runs
+// after the same checks that gate the email (booking still confirmed, host's
+// notify_reminder on), so an external SMS/push sender stays off whenever the email
+// would. It runs before the email: if sending the email fails the job retries, and the
+// delivery key (booking, hours_before, start) collapses the second enqueue, so the
+// receiver never gets the same reminder twice. A reschedule changes start_at and
+// therefore the key, so the new time gets its own reminder.
+func (w *Worker) enqueueReminderWebhook(ctx context.Context, bookingID string, hoursBefore int,
+	hostID, status, createdAt string, d mailer.BookingData) error {
+	start := d.StartAt.UTC().Format(time.RFC3339)
+	created := createdAt
+	if t, err := time.Parse(time.RFC3339Nano, createdAt); err == nil {
+		created = t.UTC().Format(time.RFC3339)
+	}
+	key := fmt.Sprintf("booking.reminder|%s|%d|%s", bookingID, hoursBefore, start)
+	if err := w.svc.EnqueueOnce(ctx, "booking.reminder", webhook.BookingPayload{
+		ID:            bookingID,
+		EventTypeSlug: d.EventTypeSlug,
+		HostID:        hostID,
+		StartAt:       start,
+		EndAt:         d.EndAt.UTC().Format(time.RFC3339),
+		Status:        status,
+		LocationValue: d.LocationValue,
+		CreatedAt:     created,
+		HoursBefore:   hoursBefore,
+	}, key); err != nil {
+		return fmt.Errorf("worker: reminder: enqueue booking.reminder webhook: %w", err)
+	}
+	return nil
 }
 
 func (w *Worker) deliverWebhook(ctx context.Context, jobPayload string) error {

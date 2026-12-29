@@ -137,7 +137,7 @@ func TestEmbedJSDoesNotDependOnBookingLogic(t *testing.T) {
 func TestCreationSurfacesShareGuestsAndConferenceHooks(t *testing.T) {
 	var bookBuf bytes.Buffer
 	// Rendered with both features on: the markup is conditional on them.
-	data := bookPageData{T: i18n.Default().T, MaxGuests: 3, GuestsHint: "hint",
+	data := bookPageData{T: i18n.Default().T, MaxGuests: 3, GuestsHint: "hint", PhoneChoice: true,
 		ConferenceOptions: []conferenceOption{{"google_meet", "Google Meet"}, {"teams", "Microsoft Teams"}},
 		DefaultConference: "teams"}
 	if err := bookTmpl.Execute(&bookBuf, data); err != nil {
@@ -153,7 +153,9 @@ func TestCreationSurfacesShareGuestsAndConferenceHooks(t *testing.T) {
 		"guest-add-btn", "guest-error", "guests-hint",
 		"conference-field", "conference-options", "conference-option",
 		// POST /v1/bookings fields
-		"guests:", "conference:",
+		"guests:", "conference:", "location_choice:",
+		// Phone choice disables and hides the video platform selector.
+		"conferenceField.disabled", "conferenceField.classList.toggle",
 	}
 	for _, h := range hooks {
 		for name, src := range surfaces {
@@ -195,6 +197,34 @@ func TestCreationSurfacesShareGuestsAndConferenceHooks(t *testing.T) {
 		"conference_label", "conference_google_meet", "conference_teams", "conference_zoom"} {
 		if en.T(key) == key {
 			t.Errorf("locale key %q is missing from en.json", key)
+		}
+	}
+}
+
+// All reschedule slot requests, including next-available probing, must respect the
+// booking's existing mandatory host seats rather than the event type's current roster.
+func TestManagePageUsesBookingSlots(t *testing.T) {
+	if !strings.Contains(manageTmplSrc, "/manage/${TOKEN}/slots?") ||
+		strings.Contains(manageTmplSrc, "/v1/event-types/${SLUG}/slots?") {
+		t.Error("manage.html must load slots using the booking's manage token")
+	}
+}
+
+// TestBookingSurfaces_honeypotIsReadonly: browsers autofill hidden fields but skip
+// read-only ones, so without this a real attendee can be rejected as a bot (#33).
+func TestBookingSurfaces_honeypotIsReadonly(t *testing.T) {
+	for name, src := range map[string]string{
+		"book.html": bookTmplSrc,
+		"embed.js":  string(embedJS),
+	} {
+		var trap string
+		for _, line := range strings.Split(src, "\n") {
+			if strings.Contains(line, "tabindex") && strings.Contains(line, "hp_extra") {
+				trap = line
+			}
+		}
+		if !strings.Contains(trap, "readonly") {
+			t.Errorf("%s: honeypot input is not readonly: %q", name, strings.TrimSpace(trap))
 		}
 	}
 }

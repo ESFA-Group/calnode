@@ -207,8 +207,8 @@ func TestEmailLog_brokenTransportAlertsAndResendRecovers(t *testing.T) {
 	f.flaky.fail.Store(true)
 
 	id := f.createBooking(t) // fatal unless 201
-	// sendWithRetry waits 5s before its second attempt.
-	f.waitLog(t, id, 10*time.Second, func(rows []logRow) bool {
+	// Host and attendee each wait 5s for a retry, in sequence.
+	f.waitLog(t, id, 15*time.Second, func(rows []logRow) bool {
 		n := 0
 		for _, r := range rows {
 			if r.Role == "attendee" && r.Status == "failed" {

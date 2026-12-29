@@ -135,6 +135,24 @@ func TestAddGuest_fallsBackToEmail(t *testing.T) {
 	}
 }
 
+func TestAddGuest_noInvite(t *testing.T) {
+	f := newInviteFixture(t, true)
+	prov := &addingProvider{inviteProvider: f.cal}
+	svc := calendar.NewService(f.h.db)
+	svc.Register(prov)
+	f.h.SetCalendar(svc)
+	if rec := f.createEventType(t, "intro", "none"); rec.Code != http.StatusCreated {
+		t.Fatal(rec.Body.String())
+	}
+	id, _ := f.book(t, "intro")
+	if rec := f.postGuest(t, id, `{"email":"`+addedGuest+`"}`); rec.Code != http.StatusCreated {
+		t.Fatal(rec.Body.String())
+	}
+	if m := f.mail.find(addedGuest); m == nil || icsOf(m) != "" || len(prov.calls()) != 0 {
+		t.Error("expected a confirmation without a calendar invitation")
+	}
+}
+
 // Calnode-invited booking: the guest gets Calnode's invite, with the booking's UID so later
 // reschedules and cancellations update the same calendar entry.
 func TestAddGuest_calnodeInvite(t *testing.T) {

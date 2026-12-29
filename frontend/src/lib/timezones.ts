@@ -3,19 +3,20 @@
 
 import { DateTime, IANAZone } from 'luxon';
 
-/** A short fallback list, only for browsers without Intl.supportedValuesOf. */
+/** Common zones, including current IANA aliases omitted by some browsers. */
 const FALLBACK_ZONES = [
 	'Pacific/Auckland', 'Australia/Sydney', 'Australia/Melbourne', 'Asia/Tokyo', 'Asia/Shanghai',
-	'Asia/Singapore', 'Asia/Kolkata', 'Asia/Karachi', 'Asia/Dubai', 'Asia/Tehran', 'Asia/Riyadh',
-	'Europe/Istanbul', 'Asia/Amman', 'Europe/Moscow', 'Africa/Cairo', 'Europe/Athens', 'Europe/Berlin',
+	'Asia/Singapore', 'Asia/Ho_Chi_Minh', 'Asia/Yangon', 'Asia/Kolkata', 'Asia/Karachi', 'Asia/Dubai', 'Asia/Tehran', 'Asia/Riyadh',
+	'Europe/Istanbul', 'Asia/Amman', 'Europe/Moscow', 'Europe/Kyiv', 'Africa/Asmara', 'Africa/Cairo', 'Europe/Athens', 'Europe/Berlin',
 	'Europe/Paris', 'Europe/Amsterdam', 'Europe/London', 'America/Sao_Paulo', 'America/New_York',
-	'America/Chicago', 'America/Denver', 'America/Los_Angeles', 'Pacific/Honolulu', 'UTC'
+	'America/Nuuk', 'America/Chicago', 'America/Denver', 'America/Los_Angeles', 'Pacific/Honolulu', 'UTC'
 ];
 
 // Chrome still lists some zones under their pre-rename IANA names, so a search for
 // "Kolkata" or "Kyiv" found nothing. Offer the current name; Go's tzdata knows both.
 const RENAMED: Record<string, string> = {
 	'Asia/Calcutta': 'Asia/Kolkata',
+	'Africa/Asmera': 'Africa/Asmara',
 	'Europe/Kiev': 'Europe/Kyiv',
 	'Asia/Saigon': 'Asia/Ho_Chi_Minh',
 	'Asia/Katmandu': 'Asia/Kathmandu',
@@ -41,8 +42,8 @@ export function allTimeZones(): string[] {
 	} catch {
 		/* older browser */
 	}
-	if (list.length === 0) list = FALLBACK_ZONES;
-	const zones = new Set(list.map((z) => (RENAMED[z] && IANAZone.isValidZone(RENAMED[z]) ? RENAMED[z] : z)));
+	const supported = [...list, ...FALLBACK_ZONES.filter((z) => IANAZone.isValidZone(z))];
+	const zones = new Set(supported.map((z) => (RENAMED[z] && IANAZone.isValidZone(RENAMED[z]) ? RENAMED[z] : z)));
 	zones.add('UTC');
 	cached = [...zones];
 	return cached;

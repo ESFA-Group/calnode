@@ -31,7 +31,7 @@ type providerInvite struct {
 // after the events were written and before any was cancelled.
 func (h *Handler) providerEventInvite(ctx context.Context, b *booking.Booking, hosts []assignedHost) *providerInvite {
 	gc := h.getCal()
-	if gc == nil || b.InviteDelivery == booking.InviteByCalnode {
+	if gc == nil || hostEventsGuestless(b.InviteDelivery) {
 		return nil
 	}
 	seat := -1

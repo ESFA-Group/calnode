@@ -13,6 +13,21 @@
  *   <script src="https://booking.example.com/embed.js" async></script>
  *   <calnode-booking slug="intro-call"></calnode-booking>        <!-- inline -->
  *   <button data-calnode-popup="intro-call">Book a call</button>  <!-- popup  -->
+ *
+ * Optional identity prefill (#255): when the host page already knows the booker, pass
+ * name/email and the form opens with those fields filled and read-only.
+ *
+ *   <calnode-booking slug="intro-call" name="John Doe" email="john@doe.com"></calnode-booking>
+ *
+ * Read-only is a convenience, not a guarantee: the booking endpoint still accepts
+ * whatever a request sends, so this does not prove who booked.
+ *
+ * Optional metadata: a JSON object of string values the host page attaches to the
+ * booking, such as where the visitor came from. It is delivered only to webhooks that
+ * select the "metadata" field, never shown to the attendee. If it is invalid the widget
+ * warns once in the console and books without it.
+ *
+ *   <calnode-booking slug="intro-call" metadata='{"utm_source":"linkedin","utm_campaign":"q1"}'></calnode-booking>
  */
 (function () {
   'use strict';
@@ -33,13 +48,58 @@
   // the /public call, matching the ?lang= override semantics on book.html/manage.html.
   // /public returns the resolved {locale, i18n} once; cached on the instance and reused
   // by every subsequent render, not refetched per-request.
+  // The attribute is sent whole: the server tries the exact code first and then the
+  // primary language (i18n.getOverride), so lang="de-DE" still selects de while
+  // lang="fr-CA" and lang="de-x-neutral" select their own catalogues. Trimming to the
+  // primary subtag here made those two unreachable from the widget.
   function langOverride(el) {
-    var v = el.getAttribute('lang');
-    return v ? v.split('-')[0] : '';
+    return el.getAttribute('lang') || '';
   }
   // t: pure lookup, not a method — mirrors internal/i18n.Locale.T (falls back to the
   // key itself if the string table hasn't loaded yet or the key is missing).
   function t(i18n, key) { return (i18n && i18n[key]) || key; }
+  // redirectTarget: the post-booking redirect, re-checked before use, or '' (#268).
+  // Mirrors BookingLogic.redirectTarget in internal/handler/assets/booking-logic.js; this
+  // widget does NOT load that module, so the two must be kept in step.
+  function redirectTarget(raw, bookingId, withId) {
+    if (typeof raw !== 'string' || raw === '' || /[\u0000-\u0020\u007f]/.test(raw)) return '';
+    var u;
+    try { u = new URL(raw); } catch (e) { return ''; }
+    if (u.protocol !== 'https:' || !u.hostname || u.username || u.password) return '';
+    if (withId && bookingId) u.searchParams.set('booking_id', String(bookingId));
+    return u.href;
+  }
+  // metadataProblem: why the metadata="" attribute cannot be sent, or '' if it can.
+  // Mirrors the limits of booking.EncodeMetadata in internal/booking/metadata.go, so a
+  // value the server would refuse is dropped here instead of failing the booking; keep
+  // the two in step. Where they could disagree, this side is the stricter one: length
+  // counts UTF-16 units (Go counts characters), and the size counts U+2028/U+2029 as
+  // the 6-byte escapes Go writes.
+  function metadataProblem(obj) {
+    if (obj === null || typeof obj !== 'object' || Array.isArray(obj)) return 'it is not a JSON object';
+    var keys = Object.keys(obj);
+    if (keys.length > 20) return 'it has more than 20 keys';
+    for (var i = 0; i < keys.length; i++) {
+      if (!/^[a-z0-9_]{1,40}$/.test(keys[i])) return 'key "' + keys[i] + '" is not 1-40 characters of a-z, 0-9 and _';
+      if (typeof obj[keys[i]] !== 'string') return 'the value of "' + keys[i] + '" is not a string';
+      if (obj[keys[i]].length > 500) return 'the value of "' + keys[i] + '" is longer than 500 characters';
+    }
+    var json = JSON.stringify(obj).replace(/[\u2028\u2029]/g, '\\u2028');
+    if (new TextEncoder().encode(json).length > 4096) return 'it is larger than 4096 bytes';
+    return '';
+  }
+  // parseMetadata: the attribute as an object to send, or null for none. A bad value is
+  // dropped with one console.warn: it must never cost the attendee their booking.
+  function parseMetadata(raw) {
+    if (raw === null || raw.trim() === '') return null;
+    var obj, problem;
+    try { obj = JSON.parse(raw); problem = metadataProblem(obj); } catch (e) { problem = 'it is not valid JSON'; }
+    if (problem) {
+      console.warn('<calnode-booking>: ignoring the metadata attribute because ' + problem + '.');
+      return null;
+    }
+    return Object.keys(obj).length ? obj : null;
+  }
   // fmt: argument substitution for the translated strings that carry one — %s in order,
   // plus the indexed %[n]s a translation may use to reorder. Mirrors BookingLogic.fmt in
   // internal/handler/assets/booking-logic.js; this widget does NOT load that module (see
@@ -105,7 +165,7 @@
   var SVG_PREV = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>';
   var SVG_NEXT = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>';
   var SVG_BACK = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>';
-  var SVG_CHECK = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="#16a34a" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>';
+  var SVG_CHECK = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>';
   var SVG_X = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>';
   var SVG_X_SMALL = '<svg aria-hidden="true" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>';
   var SVG_SPARK = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 4.8L18.7 9.7l-4.8 1.9L12 16.4l-1.9-4.8L5.3 9.7l4.8-1.9L12 3z"/></svg>';
@@ -133,6 +193,23 @@
   function endOfMonth(d) { return new Date(d.getFullYear(), d.getMonth() + 1, 0); }
   function addMonths(d, n) { return new Date(d.getFullYear(), d.getMonth() + n, 1); }
   function mondayIndex(d) { return (d.getDay() + 6) % 7; }
+  // earliestFreeSlot and monthsToProbe mirror BookingLogic's in booking-logic.js, which this
+  // widget does not load; keep them in step. No excludeStart: the widget only books, it
+  // never reschedules, so there is no current booking to leave out.
+  function earliestFreeSlot(slots) {
+    var best = null;
+    (slots || []).forEach(function (s) {
+      if (best === null || Date.parse(s.start) < Date.parse(best.start)) best = s;
+    });
+    return best === null ? null : { slot: best, day: dayKey(best.start) };
+  }
+  function monthsToProbe(now, maxDate, capMonths) {
+    var out = [];
+    var first = now.getFullYear() * 12 + now.getMonth();
+    var last = maxDate ? maxDate.getFullYear() * 12 + maxDate.getMonth() : first + (capMonths || 12) - 1;
+    for (var idx = first; idx <= last; idx++) out.push({ year: Math.floor(idx / 12), month: idx % 12 });
+    return out;
+  }
   function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]; }); }
   // Group host label: "Alex", "Alex & Sam", "Alex, Sam & Jo", "A, B, C & 2 others" — or
   // "Alex, Sam y 2 más" in Spanish. Separator and conjunction come from the locale, not
@@ -159,7 +236,7 @@
   // letterbox banner → stacked), step-flow visibility, powered footer. The visual
   // primitives all come from the shared booking.css <link>.
   var STYLE = '' +
-    ':host{all:initial;display:block;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:#111827;line-height:1.5;}' +
+    ':host{all:initial;display:block;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;color:var(--booking-text,#111827);line-height:1.5;}' +
     '.wrap{container-type:inline-size;}' +
     '.card{box-shadow:0 1px 3px rgba(0,0,0,.06);}' +
     // Constrained widths: info becomes a compact horizontal header bar (avatar left,
@@ -168,7 +245,7 @@
       '.card{flex-wrap:wrap;}' +
       // min-width:0 lets the info pane shrink to the card width so its text wraps
       // instead of overflowing to the right.
-      '.info{width:100%;flex-basis:100%;min-width:0;border-right:none;border-bottom:1px solid #e5e7eb;}' +
+      '.info{width:100%;flex-basis:100%;min-width:0;border-right:none;border-bottom:1px solid var(--booking-border,#e5e7eb);}' +
       '.info-head{display:flex;align-items:center;gap:14px;}' +
       '.info .host-faces{margin-bottom:0;flex-shrink:0;}' +
       '.info .avatar-img,.info .avatar-initials{width:46px;height:46px;margin-bottom:0;font-size:1.05rem;}' +
@@ -179,14 +256,14 @@
       // 2-line clamp is applied by JS (the shared .clamp class) only when overflowing.
       '.info .meta{flex-direction:row;flex-wrap:wrap;gap:5px 14px;margin-top:12px;}' +
       '.info .description{margin-top:6px;overflow-wrap:break-word;}' +
-      '.cal-col{border-right:1px solid #e5e7eb;}' +
+      '.cal-col{border-right:1px solid var(--booking-border,#e5e7eb);}' +
     '}' +
     // Narrow / mobile: stack the panes; JS shows one at a time (step-flow). The info
     // header stays the horizontal bar (flex-basis reset so it sizes to content).
     '@container (max-width:559px){' +
       '.card{flex-direction:column;flex-wrap:nowrap;}' +
       '.info{flex-basis:auto;}' +
-      '.cal-col{border-right:none;border-bottom:1px solid #e5e7eb;}' +
+      '.cal-col{border-right:none;border-bottom:1px solid var(--booking-border,#e5e7eb);}' +
       '.cal-grid{grid-template-columns:repeat(7,1fr);width:100%;}' +
       '.ch,.cd{width:100%;}' +
     '}' +
@@ -196,10 +273,15 @@
     '.card.step-cal .right-col{display:none;}' +
     '.card.step-right .cal-col{display:none;}' +
     '.card.step-right .info{display:none;}' +
-    '.powered{text-align:center;font-size:.6875rem;color:#9ca3af;padding:10px;}' +
-    '.powered a{color:#6b7280;text-decoration:none;font-weight:600;}' +
+    // Next available (#254): booking.css picks between its two copies on the viewport
+    // width, but the widget steps on its own width, so the step classes pick here.
+    '.right-col .next-available{display:block;}' +
+    '.cal-col .next-available{display:none;}' +
+    '.card.step-cal .cal-col .next-available{display:block;}' +
+    '.powered{text-align:center;font-size:.6875rem;color:var(--booking-text-subtle,#9ca3af);padding:10px;}' +
+    '.powered a{color:var(--booking-text-muted,#6b7280);text-decoration:none;font-weight:600;}' +
     '.powered a:hover{text-decoration:underline;}' +
-    '.loading{padding:48px 24px;color:#6b7280;font-size:.875rem;text-align:center;}' +
+    '.loading{padding:48px 24px;color:var(--booking-text-muted,#6b7280);font-size:.875rem;text-align:center;}' +
     '.infotext{display:block;}' +
     '@media (max-width:560px){:host([data-modal]) .card{min-height:100dvh;border-radius:0;}}';
 
@@ -215,6 +297,10 @@
       if (this._mounted) return;
       this._mounted = true;
       this.slug = this.getAttribute('slug');
+      // Optional identity prefill (#255). Trimmed; empty means "leave the field editable".
+      this.prefillName = (this.getAttribute('name') || '').trim();
+      this.prefillEmail = (this.getAttribute('email') || '').trim();
+      this.metadata = parseMetadata(this.getAttribute('metadata'));
       this.root = this.attachShadow({ mode: 'open' });
       var cssLink = el('link', { rel: 'stylesheet', href: BASE + '/booking.css' });
       // .clamp styling arrives with the stylesheet, so re-measure the description
@@ -263,7 +349,9 @@
         this.setAttribute('lang', this.locale || 'en'); // accessibility: announce the resolved language
         this.questions = (r[1] && r[1].items) || [];
         this.ensureAsstDrawer();
-        await this.loadMonth();
+        var month = this.loadMonth();
+        this.loadNextAvailable(); // shares the current month's /slots request with loadMonth
+        await month;
         this.render();
       } catch (e) {
         this.wrap.innerHTML = '';
@@ -273,12 +361,58 @@
       }
     }
 
+    // One /slots request per range at a time: on load, loadMonth and loadNextAvailable ask
+    // for the current month together and share the answer.
+    fetchSlots(from, to) {
+      var path = '/v1/event-types/' + encodeURIComponent(this.slug) + '/slots?from=' + ymd(from) + '&to=' + ymd(to) + '&tz=' + encodeURIComponent(TZ);
+      var inFlight = this._slotsInFlight = this._slotsInFlight || {};
+      return inFlight[path] || (inFlight[path] = api(path).finally(function () { delete inFlight[path]; }));
+    }
+
+    // Next available (#254), the same rule as book.html: the soonest FREE slot, walking
+    // month by month but never past max_future_days, and nothing at all when a request
+    // fails or the calendar check is degraded.
+    async loadNextAvailable() {
+      if (!this.info.show_next_available) return;
+      var today = new Date(); today.setHours(0, 0, 0, 0);
+      var days = this.info.max_future_days;
+      var months = monthsToProbe(today, days > 0 ? new Date(today.getTime() + days * 86400000) : null);
+      for (var i = 0; i < months.length; i++) {
+        var first = new Date(months[i].year, months[i].month, 1), r;
+        try { r = await this.fetchSlots(first < today ? today : first, endOfMonth(first)); } catch (e) { return; }
+        if (r.degraded) return;
+        var hit = earliestFreeSlot(r.slots);
+        if (hit) {
+          this.nextAvailable = hit;
+          if (this.card && this.state.view === 'pick') this.render();
+          return;
+        }
+      }
+    }
+
+    // nextButton — opens the next available day, or null when there is none to offer.
+    nextButton() {
+      var self = this, hit = this.nextAvailable;
+      if (!hit) return null;
+      var b = el('button', {
+        type: 'button', class: 'next-available',
+        text: fmt(t(this.i18n, 'next_available_hint'), [shortDay(hit.slot.start, this.locale), timeLabel(hit.slot.start, this.locale)]),
+      });
+      b.addEventListener('click', function () {
+        var p = hit.day.split('-').map(Number);
+        self.state.month = new Date(p[0], p[1] - 1, 1);
+        self.state.day = hit.day; self.state.view = 'pick';
+        self.loadMonth().then(function () { self.render(); });
+      });
+      return b;
+    }
+
     async loadMonth() {
       var first = this.state.month, last = endOfMonth(first);
       var today = new Date(); today.setHours(0, 0, 0, 0);
       var from = first < today ? today : first;
       try {
-        var r = await api('/v1/event-types/' + encodeURIComponent(this.slug) + '/slots?from=' + ymd(from) + '&to=' + ymd(last) + '&tz=' + encodeURIComponent(TZ));
+        var r = await this.fetchSlots(from, last);
         // `taken` is present only when the event type opts into showing booked times.
         // Tag on the way in so the renderer needs no second lookup, and so a taken entry
         // can never be mistaken for a bookable one further down.
@@ -456,7 +590,17 @@
           this.asstMessages.push({ role: 'assistant', content: botEl.textContent });
           if (booking) botEl.className = 'asst-msg ok';
         }
-        if (booking) this.dispatchEvent(new CustomEvent('calnode:booked', { bubbles: true, composed: true, detail: booking }));
+        if (booking) {
+          // A chat booking ends the widget the same way as the form: the final state, with
+          // "Continue" when a redirect is configured (#268).
+          if (booking.id && this.state.view !== 'confirm') {
+            this.state.slot = { start: booking.start_at };
+            this.state.bookingId = booking.id;
+            this.state.view = 'confirm';
+            this.render();
+          }
+          this.dispatchEvent(new CustomEvent('calnode:booked', { bubbles: true, composed: true, detail: booking }));
+        }
       } catch (e) {
         if (typing.parentNode) typing.remove();
         this.asstAdd(t(this.i18n, 'assistant_error'), 'note');
@@ -482,6 +626,9 @@
 
     calPane() {
       var self = this, st = this.state, first = st.month;
+      // A confirmed booking is final (#268): the calendar renders but no longer responds,
+      // so a second booking cannot start from it. "Book another time" is the way back.
+      var isFinal = st.view === 'confirm';
       var grid = el('div', { class: 'cal-grid' });
       this.dow.forEach(function (d) { grid.appendChild(el('div', { class: 'ch', text: d })); });
       for (var i = 0; i < mondayIndex(first); i++) grid.appendChild(el('div', { class: 'cd', text: '' }));
@@ -491,20 +638,21 @@
         var has = !!st.slotsByDay[key] && key >= todayKey;
         var cls = 'cd' + (has ? ' available' : '') + (st.day === key ? ' sel' : '') + (key === todayKey ? ' today' : '');
         var btn = el('button', { class: cls, text: String(d) });
-        if (!has) btn.disabled = true;
+        if (!has || isFinal) btn.disabled = true;
         else btn.addEventListener('click', (function (k) { return function () { self.state.day = k; self.state.view = 'pick'; self.render(); }; })(key));
         grid.appendChild(btn);
       }
       var prev = el('button', { 'aria-label': t(this.i18n, 'prev_month_aria'), html: SVG_PREV });
-      prev.disabled = !(startOfMonth(first) > startOfMonth(new Date()));
+      prev.disabled = isFinal || !(startOfMonth(first) > startOfMonth(new Date()));
       prev.addEventListener('click', function () { self.nav(-1); });
       var next = el('button', { 'aria-label': t(this.i18n, 'next_month_aria'), html: SVG_NEXT });
+      next.disabled = isFinal;
       next.addEventListener('click', function () { self.nav(1); });
       var nav = el('div', { class: 'cal-nav' }, [
         el('span', { class: 'month-label', text: first.toLocaleDateString(this.locale, { month: 'long', year: 'numeric' }) }),
         prev, next,
       ]);
-      return el('section', { class: 'cal-col' }, [nav, grid, el('p', { class: 'tz-label', text: t(this.i18n, 'times_shown_in') + TZ })]);
+      return el('section', { class: 'cal-col' }, [this.nextButton(), nav, grid, el('p', { class: 'tz-label', text: t(this.i18n, 'times_shown_in') + TZ })]);
     }
 
     // noticeHint — the minimum-notice explanation, or '' when the event type sets none.
@@ -607,7 +755,7 @@
         }
         inner = el('div', {}, kids);
       }
-      return el('section', { class: 'right-col' }, [inner]);
+      return el('section', { class: 'right-col' }, [st.view === 'pick' ? this.nextButton() : null, inner]);
     }
 
     // dayHeader — the selected day's short label when no slot is available to derive it
@@ -623,11 +771,20 @@
       var self = this;
       var back = el('button', { class: 'back-btn', html: SVG_BACK + ' ' + t(this.i18n, 'back') });
       back.addEventListener('click', function () { self.state.view = 'pick'; self.render(); });
+      // Check native constraints on submit, but present errors in the widget locale.
       var form = el('form', { novalidate: 'novalidate' });
-      var hp = el('input', { type: 'text', name: 'hp_extra', tabindex: '-1', autocomplete: 'off' });
+      // readonly: browser autofill skips it, so it cannot reject a real person (#33).
+      var hp = el('input', { type: 'text', name: 'hp_extra', tabindex: '-1', autocomplete: 'off', readonly: 'readonly' });
       form.appendChild(el('div', { 'aria-hidden': 'true', style: 'position:absolute;left:-5000px;height:0;width:0;overflow:hidden;' }, [hp]));
-      var name = el('input', { type: 'text', required: 'required', autocomplete: 'name', placeholder: t(this.i18n, 'name_placeholder') });
-      var email = el('input', { type: 'email', required: 'required', autocomplete: 'email', placeholder: t(this.i18n, 'email_placeholder') });
+      // Pre-filled and locked when the host page supplied them. `readonly`, not
+      // `disabled`: the value still submits and the field stays focusable for screen
+      // readers, which disabled would remove from the tab order.
+      var nameAttrs = { type: 'text', required: 'required', autocomplete: 'name', placeholder: t(this.i18n, 'name_placeholder') };
+      if (self.prefillName) { nameAttrs.value = self.prefillName; nameAttrs.readonly = 'readonly'; }
+      var emailAttrs = { type: 'email', required: 'required', autocomplete: 'email', placeholder: t(this.i18n, 'email_placeholder') };
+      if (self.prefillEmail) { emailAttrs.value = self.prefillEmail; emailAttrs.readonly = 'readonly'; }
+      var name = el('input', nameAttrs);
+      var email = el('input', emailAttrs);
       form.appendChild(el('div', { class: 'field' }, [el('label', { text: t(this.i18n, 'name_label') }), name]));
       form.appendChild(el('div', { class: 'field' }, [el('label', { text: t(this.i18n, 'email_label') }), email]));
 
@@ -694,9 +851,51 @@
         ]));
       }
 
+      var confRadios = [];
+      var conferenceField = null;
+
+      var phone = el('input', { type: 'tel', maxlength: '40', autocomplete: 'tel', id: 'phone-call-number' });
+      // "We'll call you" event types require the number; allow_phone_call ones ask video or
+      // phone first. Same rules as book.html, checked again on the server.
+      var phoneRequired = !!this.info.phone_required;
+      // '' when the form offers no video / phone choice: the request keeps its old shape.
+      var locationChoice = function () { return ''; };
+      if (phoneRequired) {
+        phone.required = true;
+        form.appendChild(el('div', { class: 'field' }, [el('label', { for: 'phone-call-number', html: esc(t(this.i18n, 'phone_outbound_number')) + ' <span class="required-star">*</span>' }), phone]));
+      } else if (this.info.allow_phone_call) {
+        // An explicit video / phone choice (#263), as on book.html: the number is shown,
+        // and required, only once the attendee picks a phone call, and the choice is sent
+        // as location_choice so the server refuses a phone call without a number instead
+        // of booking the online meeting.
+        var choiceVideo = el('input', { type: 'radio', name: 'location_choice', value: 'video', id: 'location-choice-video' });
+        var choicePhone = el('input', { type: 'radio', name: 'location_choice', value: 'phone', id: 'location-choice-phone' });
+        choiceVideo.checked = true;
+        form.appendChild(el('fieldset', { class: 'field location-choice' }, [
+          el('legend', { text: t(this.i18n, 'location_choice_label') }),
+          el('div', { class: 'field-radio' }, [choiceVideo, el('label', { for: 'location-choice-video', text: t(this.i18n, 'location_choice_video') })]),
+          el('div', { class: 'field-radio' }, [choicePhone, el('label', { for: 'location-choice-phone', text: t(this.i18n, 'location_choice_phone') })]),
+        ]));
+        var phoneField = el('div', { class: 'field hidden' }, [el('label', { for: 'phone-call-number', html: esc(t(this.i18n, 'phone_outbound_number')) + ' <span class="required-star">*</span>' }), phone]);
+        form.appendChild(phoneField);
+        var syncChoice = function () {
+          var isPhone = choicePhone.checked;
+          phoneField.classList.toggle('hidden', !isPhone);
+          phone.required = isPhone;
+          phone.disabled = !isPhone;
+          if (conferenceField) {
+            conferenceField.classList.toggle('hidden', isPhone);
+            conferenceField.disabled = isPhone;
+          }
+        };
+        choiceVideo.addEventListener('change', syncChoice);
+        choicePhone.addEventListener('change', syncChoice);
+        locationChoice = function () { return choicePhone.checked ? 'phone' : 'video'; };
+        syncChoice();
+      }
+
       // Conference choice — the platforms /public offers (values + labels already
       // translated server-side; empty = no picker), preselecting the event type's own.
-      var confRadios = [];
       var confList = this.info.conference_options || [];
       if (confList.length) {
         var defConf = this.info.default_conference;
@@ -706,14 +905,12 @@
           confRadios.push(radio);
           return el('label', { class: 'conference-option' }, [radio, el('span', { text: o.label })]);
         });
-        form.appendChild(el('fieldset', { class: 'field conference-field' }, [
+        conferenceField = el('fieldset', { class: 'field conference-field' }, [
           el('legend', { text: t(this.i18n, 'conference_label') }),
           el('div', { class: 'conference-options' }, confOpts),
-        ]));
+        ]);
+        form.appendChild(conferenceField);
       }
-
-      var phone = el('input', { type: 'tel', maxlength: '40', autocomplete: 'tel', id: 'phone-call-number' });
-      if (this.info.allow_phone_call) form.appendChild(el('div', { class: 'field' }, [el('label', { for: 'phone-call-number', text: t(this.i18n, 'phone_call_number') }), phone]));
       var qInputs = [];
       this.questions.forEach(function (q) {
         var inp, field;
@@ -728,6 +925,15 @@
           inp = el('select', {}, [el('option', { value: '', text: t(self.i18n, 'choose_option') })].concat((q.options || []).map(function (o) { return el('option', { value: o, text: o }); })));
           if (q.required) inp.required = true;
           field = el('div', { class: 'field' }, [el('label', { html: esc(q.label) + (q.required ? ' <span class="required-star">*</span>' : '') }), inp]);
+        } else if (q.type === 'phone') {
+          // A phone question (#260): a tel input like book.html's. The server normalises
+          // the answer to E.164 and refuses what it can't; the placeholder shows the
+          // default country code, so a national number reads as fine.
+          var telAttrs = { type: 'tel', inputmode: 'tel', autocomplete: 'tel', maxlength: '40' };
+          if (q.default_country_code) telAttrs.placeholder = q.default_country_code + ' …';
+          inp = el('input', telAttrs);
+          if (q.required) inp.required = true;
+          field = el('div', { class: 'field' }, [el('label', { html: esc(q.label) + (q.required ? ' <span class="required-star">*</span>' : '') }), inp]);
         } else {
           inp = el('textarea', { rows: '3' });
           if (q.required) inp.required = true;
@@ -736,17 +942,31 @@
         form.appendChild(field);
         qInputs.push({ q: q, inp: inp });
       });
-      var errBox = el('p', { class: 'form-error' });
+      var errBox = el('p', { class: 'form-error', role: 'alert' });
       var cta = el('button', { class: 'btn-primary', type: 'submit', text: t(this.i18n, 'confirm_booking') });
       form.appendChild(errBox); form.appendChild(cta);
+      form.addEventListener('input', function () { errBox.textContent = ''; });
       form.addEventListener('submit', function (e) {
         e.preventDefault();
+        // In flight already (double click, Enter), or already booked: never send twice.
+        if (cta.disabled || self.state.view === 'confirm') return;
         errBox.textContent = '';
+        var invalid = !name.value.trim() ? name : form.querySelector(':invalid:not(#guest-input)');
+        if (invalid) {
+          errBox.textContent = t(self.i18n, 'required_fields_error');
+          invalid.focus();
+          return;
+        }
+        var choice = locationChoice();
+        if ((phoneRequired || choice === 'phone') && !phone.value.trim()) {
+          errBox.textContent = t(self.i18n, 'required_fields_error');
+          return;
+        }
         // A guest typed but never added counts; a malformed one stops here, by its field.
         if (guestInput && !tryAddGuest(true)) { guestInput.focus(); return; }
         var guestsOut = guestInput ? guestsForSubmit(guests, email.value) : [];
         var conference = '';
-        confRadios.forEach(function (r) { if (r.checked) conference = r.value; });
+        if (choice !== 'phone') confRadios.forEach(function (r) { if (r.checked) conference = r.value; });
         cta.disabled = true; cta.textContent = t(self.i18n, 'confirming');
         var answers = [];
         qInputs.forEach(function (x) {
@@ -759,9 +979,11 @@
             answers.push({ question_id: x.q.id, value: x.inp.value });
           }
         });
+        var payload = { event_type_slug: self.slug, start_at: slot.start, name: name.value.trim(), email: email.value.trim().toLowerCase(), phone: choice === 'video' ? '' : phone.value.trim(), location_choice: choice, guests: guestsOut.length ? guestsOut : undefined, conference: conference || undefined, timezone: TZ, language: self.locale, hp_extra: hp.value, answers: answers };
+        if (self.metadata) payload.metadata = self.metadata;
         fetch(BASE + '/v1/bookings', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ event_type_slug: self.slug, start_at: slot.start, name: name.value.trim(), email: email.value.trim().toLowerCase(), phone: phone.value.trim(), guests: guestsOut.length ? guestsOut : undefined, conference: conference || undefined, timezone: TZ, language: self.locale, hp_extra: hp.value, answers: answers }),
+          body: JSON.stringify(payload),
         }).then(function (r) {
           return r.json().then(function (data) { return { ok: r.ok, status: r.status, data: data }; });
         }).then(function (res) {
@@ -776,6 +998,7 @@
           // Paid event types: the server returns a Stripe Checkout URL. Send the visitor
           // there (top window, so it isn't trapped in the host page's frame).
           if (res.data && res.data.checkout_url) { (window.top || window).location.href = res.data.checkout_url; return; }
+          self.state.bookingId = (res.data && res.data.id) || '';
           self.state.view = 'confirm'; self.render();
           self.dispatchEvent(new CustomEvent('calnode:booked', { bubbles: true, composed: true, detail: res.data }));
         }).catch(function (err) {
@@ -786,18 +1009,40 @@
       return el('div', {}, [back, el('p', { class: 'slot-label', text: shortDay(slot.start, this.locale) + ' · ' + timeLabel(slot.start, this.locale) }), form]);
     }
 
+    // confirmView is the final state (#268). The widget never navigates the host page, so
+    // "Book another time" resets the widget's own state instead, and reloads the month,
+    // which no longer offers the slot just taken.
     confirmView(slot) {
+      var self = this;
+      var again = el('button', { class: 'book-another', type: 'button', text: t(this.i18n, 'book_another_time') });
+      again.addEventListener('click', function () { self.bookAnother(); });
+      // A configured redirect is offered, never followed: navigating would take the
+      // customer's own site away. "Continue" opens it in a new tab instead (#268).
+      var info = this.info || {};
+      var target = redirectTarget(info.redirect_url, this.state.bookingId, info.redirect_with_booking_id);
+      var cont = null;
+      if (target) {
+        cont = el('button', { class: 'btn-primary continue-link', type: 'button', text: t(this.i18n, 'continue') });
+        cont.addEventListener('click', function () { window.open(target, '_blank', 'noopener'); });
+      }
       return el('div', {}, [
         el('div', { class: 'confirm-icon', html: SVG_CHECK }),
         el('div', { class: 'confirm-view' }, [
           el('h3', { text: t(this.i18n, 'booking_confirmed') }),
           el('p', { class: 'when', text: shortDay(slot.start, this.locale) + ' · ' + timeLabel(slot.start, this.locale) }),
           el('p', { class: 'sub', text: t(this.i18n, 'confirmation_email_sent') }),
-        ]),
+        ].concat(cont ? [cont] : [], [again])),
       ]);
     }
 
+    bookAnother() {
+      this.state.day = null; this.state.slot = null; this.state.bookingId = ''; this.state.view = 'pick';
+      var self = this;
+      this.loadMonth().then(function () { self.render(); });
+    }
+
     nav(delta) {
+      if (this.state.view === 'confirm') return;
       this.state.month = addMonths(this.state.month, delta);
       this.state.day = null; this.state.view = 'pick';
       var self = this;
@@ -818,7 +1063,7 @@
     render() {
       var self = this;
       this.wrap.innerHTML = '';
-      this.card = el('div', { class: 'card' }, [this.infoPane(), this.calPane(), this.rightPane()]);
+      this.card = el('div', { class: 'card' + (this.state.view === 'confirm' ? ' is-final' : '') }, [this.infoPane(), this.calPane(), this.rightPane()]);
       // In step-flow, a slots/form view needs a back-to-calendar affordance.
       if (this.narrow && (this.state.view === 'pick' && this.state.day)) {
         var rc = this.card.querySelector('.right-col');
@@ -829,7 +1074,9 @@
       var toggle = this.card.querySelector('.desc-toggle');
       if (toggle) toggle.addEventListener('click', function () { self.descExpanded = !self.descExpanded; self.syncDesc(); });
       this.wrap.appendChild(this.card);
-      this.wrap.appendChild(el('div', { class: 'powered', html: t(this.i18n, 'powered_by') + ' <a href="https://calnode.com" target="_blank" rel="noopener">Calnode</a>' }));
+      if (!this.info.hide_powered_by) {
+        this.wrap.appendChild(el('div', { class: 'powered', html: t(this.i18n, 'powered_by') + ' <a href="https://calnode.com" target="_blank" rel="noopener">Calnode</a>' }));
+      }
       this.applyStep();
       this.cw = this.wrap.getBoundingClientRect().width || this.cw;
       requestAnimationFrame(function () { self.syncDesc(); });
@@ -839,14 +1086,38 @@
   customElements.define('calnode-booking', CalnodeBooking);
 
   // ── popup mode (isolated in its own Shadow DOM so host CSS can't break it) ──
+  // That isolation also means no page rule reaches the popup's widget or this chrome:
+  // both sit inside the popup's shadow root. openPopup therefore copies the --booking-*
+  // colours from the trigger (see POPUP_THEME_PROPS); values on :root inherit anyway.
+  // The fallbacks below are the popup's own pre-existing colours.
   var POPUP_STYLE = '' +
     ':host{all:initial;}' +
     '*{box-sizing:border-box;}' +
-    '.ovl{position:fixed;inset:0;background:rgba(15,23,42,.55);display:flex;align-items:flex-start;justify-content:center;overflow:auto;padding:5vh 16px;}' +
+    '.ovl{position:fixed;inset:0;background:var(--booking-overlay,rgba(15,23,42,.55));display:flex;align-items:flex-start;justify-content:center;overflow:auto;padding:5vh 16px;}' +
     '.wrap{position:relative;width:100%;max-width:860px;}' +
-    '.x{position:absolute;top:14px;right:14px;z-index:2;width:32px;height:32px;border-radius:50%;border:none;background:#fff;box-shadow:0 1px 5px rgba(15,23,42,.2);cursor:pointer;color:#334155;display:flex;align-items:center;justify-content:center;}' +
-    '.x:hover{background:#f1f5f9;}' +
+    '.x{position:absolute;top:14px;right:14px;z-index:2;width:32px;height:32px;border-radius:50%;border:none;background:var(--booking-bg,#fff);box-shadow:0 1px 5px rgba(15,23,42,.2);cursor:pointer;color:var(--booking-text,#334155);display:flex;align-items:center;justify-content:center;}' +
+    '.x:hover{background:var(--booking-surface-muted,#f1f5f9);}' +
     '@media (max-width:560px){.ovl{padding:0;}.wrap{max-width:none;min-height:100%;}}';
+
+  // The colour properties a popup takes over from its trigger (docs/ARCHITECTURE.md §15).
+  // The accent pair is left out: the widget sets it per account from /public.
+  // TestPopupThemePropsMatchTheList keeps this in step with the Go list.
+  var POPUP_THEME_PROPS = ['bg', 'surface', 'surface-muted', 'text', 'text-muted', 'text-subtle',
+    'border', 'overlay', 'danger', 'danger-bg', 'success', 'success-bg', 'warning', 'warning-bg',
+    'info', 'info-bg'];
+
+  // copyTheme sets on the popup host every --booking-* colour the trigger resolves, so a
+  // site styles a popup with the same kind of rule as an inline widget, e.g.
+  // `[data-calnode-popup] { --booking-bg: … }`. Empty values are skipped, which leaves
+  // the popup on what it inherits from :root, or on its fallbacks.
+  function copyTheme(from, to) {
+    if (!from || !from.isConnected) return;
+    var cs = getComputedStyle(from);
+    POPUP_THEME_PROPS.forEach(function (n) {
+      var v = cs.getPropertyValue('--booking-' + n).trim();
+      if (v) to.style.setProperty('--booking-' + n, v);
+    });
+  }
 
   // lang: optional explicit language override, same semantics as the inline
   // <calnode-booking lang=""> attribute — for popup mode there's no persistent element
@@ -854,9 +1125,12 @@
   // wirePopups) and forwarded here. window.Calnode.openPopup(slug, lang) also accepts
   // it directly for callers driving the popup from their own JS rather than a
   // data-calnode-popup button.
-  function openPopup(slug, lang) {
+  // trigger: optional element whose --booking-* colours the popup takes over (the button
+  // for data-calnode-popup; callers of window.Calnode.openPopup may pass their own).
+  function openPopup(slug, lang, trigger) {
     var hostEl = el('div', {});
     hostEl.setAttribute('style', 'position:fixed;inset:0;z-index:2147483647;');
+    copyTheme(trigger, hostEl);
     var sr = hostEl.attachShadow({ mode: 'open' });
     sr.appendChild(el('style', { text: POPUP_STYLE }));
     var widget = document.createElement('calnode-booking');
@@ -888,7 +1162,7 @@
   function wirePopups(scope) {
     (scope || document).querySelectorAll('[data-calnode-popup]:not([data-calnode-wired])').forEach(function (b) {
       b.setAttribute('data-calnode-wired', '1');
-      b.addEventListener('click', function (e) { e.preventDefault(); openPopup(b.getAttribute('data-calnode-popup'), b.getAttribute('lang')); });
+      b.addEventListener('click', function (e) { e.preventDefault(); openPopup(b.getAttribute('data-calnode-popup'), b.getAttribute('lang'), b); });
     });
   }
   if (document.readyState !== 'loading') wirePopups();

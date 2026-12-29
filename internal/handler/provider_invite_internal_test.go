@@ -66,7 +66,7 @@ func TestProviderInvite_quietGoogleEventInvitedByCalnode(t *testing.T) {
 	var etID string
 	_ = f.h.db.QueryRow(`SELECT event_type_id FROM bookings WHERE id = ?`, id).Scan(&etID)
 	newStart := b.StartAt.Add(24 * time.Hour)
-	updated, err := f.h.bookingSvc.Reschedule(ctx, id, newStart, newStart.Add(30*time.Minute))
+	updated, err := f.h.bookingSvc.Reschedule(ctx, id, newStart, newStart.Add(30*time.Minute), "")
 	if err != nil {
 		t.Fatalf("reschedule: %v", err)
 	}

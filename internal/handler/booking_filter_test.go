@@ -6,7 +6,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/calnode/calnode/internal/handler"
 )
@@ -19,6 +22,7 @@ type listResp struct {
 		Status        string `json:"status"`
 		HostID        string `json:"host_id"`
 		EventTypeSlug string `json:"event_type_slug"`
+		UpdatedAt     string `json:"updated_at"`
 	} `json:"items"`
 	Total  int `json:"total"`
 	Counts struct {
@@ -225,13 +229,17 @@ func TestListBookings_whenSplitsOnEndTime(t *testing.T) {
 	if r.Counts.Upcoming != 1 || r.Counts.Past != 1 {
 		t.Errorf("counts = %+v, want 1 upcoming and 1 past regardless of the active tab", r.Counts)
 	}
-	// But total is what the tab pages through: "1–1 of 2" with a Next leading nowhere
-	// was the bug.
+	// total is the size of the set being paged, so unlike counts it DOES follow
+	// `when` (#317): returning upcoming+past here told the Upcoming tab it had 2
+	// rows, enabled Next, and the page looped on an empty slice.
 	if r.Total != 1 {
-		t.Errorf("when=upcoming total = %d, want 1 (the tab's own count)", r.Total)
+		t.Errorf("total with when=upcoming = %d; want 1", r.Total)
+	}
+	if p := listBookings(t, h, key, "?when=past"); p.Total != 1 {
+		t.Errorf("total with when=past = %d; want 1", p.Total)
 	}
 	if all := listBookings(t, h, key, ""); all.Total != 2 {
-		t.Errorf("no when: total = %d, want 2", all.Total)
+		t.Errorf("total with no when = %d; want 2", all.Total)
 	}
 }
 
@@ -300,6 +308,8 @@ func TestListBookings_rejectsBadParameters(t *testing.T) {
 	for _, q := range []string{
 		"?status=banana", "?when=someday", "?from=07-2027", "?to=nonsense",
 		"?limit=0", "?limit=-1", "?limit=abc", "?offset=-1",
+		"?updated_since=yesterday", "?updated_since=2027-07-01",
+		"?after_id=b-ok", "?updated_since=2027-07-01T00:00:00Z&order=desc",
 	} {
 		req := authReq(http.MethodGet, "/v1/bookings"+q, "", key)
 		rec := httptest.NewRecorder()
@@ -308,4 +318,65 @@ func TestListBookings_rejectsBadParameters(t *testing.T) {
 			t.Errorf("%s: status = %d, want 400", q, rec.Code)
 		}
 	}
+}
+
+// TestListBookings_updatedSinceFeed walks the change feed over HTTP the way a poller
+// would: cancelled bookings included, one item per page, resuming from the last
+// item's updated_at and id, and each booking seen exactly once.
+func TestListBookings_updatedSinceFeed(t *testing.T) {
+	h, database, key, ownerID := setupWorkspaceWithDB(t)
+	_, etID := seedEventTypeHTTP(t, h, key)
+	seedBooking(t, database, "b-ok", etID, ownerID, "2027-07-01T10:00:00Z", "2027-07-01T10:30:00Z", "confirmed")
+	seedBooking(t, database, "b-gone", etID, ownerID, "2027-07-02T10:00:00Z", "2027-07-02T10:30:00Z", "cancelled")
+	seedBooking(t, database, "b-past", etID, ownerID, "2020-07-02T10:00:00Z", "2020-07-02T10:30:00Z", "confirmed")
+
+	// The feed holds back the current second; let the seeded rows settle.
+	time.Sleep(1100 * time.Millisecond)
+
+	since := "2000-01-01T00:00:00Z"
+	all := listBookings(t, h, key, "?updated_since="+url.QueryEscape(since))
+	if all.Total != 3 || len(all.Items) != 3 {
+		t.Fatalf("feed: total %d, %d items; want 3 (cancelled and past included)", all.Total, len(all.Items))
+	}
+
+	seen := map[string]string{}
+	afterID := ""
+	for range 10 {
+		q := "?limit=1&updated_since=" + url.QueryEscape(since)
+		if afterID != "" {
+			q += "&after_id=" + url.QueryEscape(afterID)
+		}
+		page := listBookings(t, h, key, q)
+		if len(page.Items) == 0 {
+			break
+		}
+		it := page.Items[0]
+		if _, dup := seen[it.ID]; dup {
+			t.Fatalf("booking %s returned twice", it.ID)
+		}
+		seen[it.ID] = it.Status
+		since, afterID = it.UpdatedAt, it.ID
+	}
+	if len(seen) != 3 || seen["b-gone"] != "cancelled" {
+		t.Errorf("walked %v; want b-ok, b-gone (cancelled) and b-past once each", seen)
+	}
+}
+
+// A client that seeds its cursor from a zero time value sends 0001-01-01T00:00:00Z. That
+// must still be the feed (cancelled included, after_id accepted), not the plain listing.
+func TestListBookings_updatedSinceZeroInstantIsStillAFeed(t *testing.T) {
+	h, database, key, ownerID := setupWorkspaceWithDB(t)
+	_, etID := seedEventTypeHTTP(t, h, key)
+	seedBooking(t, database, "b-ok", etID, ownerID, "2027-07-01T10:00:00Z", "2027-07-01T10:30:00Z", "confirmed")
+	seedBooking(t, database, "b-gone", etID, ownerID, "2027-07-02T10:00:00Z", "2027-07-02T10:30:00Z", "cancelled")
+	time.Sleep(1100 * time.Millisecond)
+
+	zero := url.QueryEscape(time.Time{}.Format(time.RFC3339))
+	all := listBookings(t, h, key, "?updated_since="+zero)
+	if all.Total != 2 || !slices.Contains(listIDs(all), "b-gone") {
+		t.Fatalf("zero instant: %v (total %d); want both bookings, the cancelled one included", listIDs(all), all.Total)
+	}
+	// after_id needs updated_since; with the zero instant it must be accepted, not
+	// refused as if updated_since were missing (listBookings fails on a non-200).
+	listBookings(t, h, key, "?updated_since="+zero+"&after_id=b-gone")
 }

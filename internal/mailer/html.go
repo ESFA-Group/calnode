@@ -42,7 +42,7 @@ const htmlLayout = `{{define "layout"}}<!doctype html>
 
 {{define "ref"}}<p style="margin:20px 0 0;font-size:12px;color:#a1a1aa;">{{.Tf "email_booking_reference" .BookingID}}</p>{{end}}
 
-{{define "note"}}{{if .CustomNote}}<div style="margin:16px 0 0;padding-top:16px;border-top:1px solid #e4e4e7;color:#52525b;font-size:13px;white-space:pre-line;">{{.CustomNote}}</div>{{end}}{{end}}
+{{define "note"}}{{if .CustomNote}}<div style="margin:16px 0 0;padding-top:16px;border-top:1px solid #e4e4e7;color:#52525b;font-size:13px;white-space:pre-line;">{{.Note}}</div>{{end}}{{end}}
 
 {{define "rebook"}}<a href="{{.BaseURL}}/book/{{.EventTypeSlug}}" style="display:block;text-align:center;text-decoration:none;background:#18181b;color:#ffffff;font-size:14px;font-weight:500;padding:11px 16px;border-radius:8px;">{{.T "email_rebook_button"}}</a>{{end}}`
 
@@ -82,14 +82,19 @@ var htmlConfirmOrg = content(`{{define "content"}}
 {{end}}`)
 
 var htmlConfirmHost = content(`{{define "content"}}
-<p style="margin:0 0 4px;">Hi {{.HostName}},</p>
-<p style="margin:0 0 20px;color:#52525b;">You have a new booking.</p>
+<p style="margin:0 0 4px;">{{.Tf "email_greeting" .HostName}}</p>
+<p style="margin:0 0 20px;color:#52525b;">{{.T "email_host_new_lead"}}</p>
 {{template "cardOpen" .}}
-<tr>` + labelTD + `Event</td><td style="padding:5px 0;font-weight:500;vertical-align:top;">{{.EventTypeName}}</td></tr>
-<tr>` + labelTD + `With</td>` + valueTD + `{{.OrganizerName}} &lt;{{.OrganizerEmail}}&gt;</td></tr>
-<tr>` + labelTD + `When</td>` + valueTD + `{{.WhenFmt}}</td></tr>
-{{if .LocationValue}}<tr>` + labelTD + `Location</td><td style="padding:5px 0;vertical-align:top;word-break:break-word;">{{.LocationValue}}</td></tr>{{end}}
+<tr>` + labelTD + `{{.T "email_label_event"}}</td><td style="padding:5px 0;font-weight:500;vertical-align:top;">{{.EventTypeName}}</td></tr>
+<tr>` + labelTD + `{{.T "email_label_with"}}</td>` + valueTD + `{{.OrganizerName}} &lt;{{.OrganizerEmail}}&gt;</td></tr>
+<tr>` + labelTD + `{{.T "email_label_when"}}</td>` + valueTD + `{{.WhenFmt}}</td></tr>
+{{if .LocationValue}}<tr>` + labelTD + `{{.T "email_label_location"}}</td><td style="padding:5px 0;vertical-align:top;word-break:break-word;">{{.LocationValue}}</td></tr>{{end}}
 {{template "cardClose" .}}
+{{if .HostAnswers}}<p style="margin:0 0 8px;font-size:13px;font-weight:500;color:#18181b;">Answers</p>
+{{template "cardOpen" .}}
+{{range .HostAnswers}}<tr><td style="color:#71717a;padding:5px 0 2px;">{{.Question}}</td></tr>
+<tr><td style="padding:0 0 5px;white-space:pre-line;word-break:break-word;">{{.Value}}</td></tr>
+{{end}}{{template "cardClose" .}}{{end}}
 {{template "ref" .}}
 {{end}}`)
 
@@ -107,13 +112,13 @@ var htmlCancelOrg = content(`{{define "content"}}
 {{end}}`)
 
 var htmlCancelHost = content(`{{define "content"}}
-<p style="margin:0 0 4px;">Hi {{.HostName}},</p>
-<p style="margin:0 0 20px;color:#52525b;">A booking has been cancelled.</p>
+<p style="margin:0 0 4px;">{{.Tf "email_greeting" .HostName}}</p>
+<p style="margin:0 0 20px;color:#52525b;">{{.T "email_host_cancelled_lead"}}</p>
 {{template "cardOpen" .}}
-<tr>` + labelTD + `Event</td><td style="padding:5px 0;font-weight:500;vertical-align:top;">{{.EventTypeName}}</td></tr>
-<tr>` + labelTD + `With</td>` + valueTD + `{{.OrganizerName}} &lt;{{.OrganizerEmail}}&gt;</td></tr>
-<tr>` + labelTD + `When</td>` + valueTD + `{{.WhenFmt}}</td></tr>
-{{if .CancellationReason}}<tr>` + labelTD + `Reason</td>` + valueTD + `{{.CancellationReason}}</td></tr>{{end}}
+<tr>` + labelTD + `{{.T "email_label_event"}}</td><td style="padding:5px 0;font-weight:500;vertical-align:top;">{{.EventTypeName}}</td></tr>
+<tr>` + labelTD + `{{.T "email_label_with"}}</td>` + valueTD + `{{.OrganizerName}} &lt;{{.OrganizerEmail}}&gt;</td></tr>
+<tr>` + labelTD + `{{.T "email_label_when"}}</td>` + valueTD + `{{.WhenFmt}}</td></tr>
+{{if .CancellationReason}}<tr>` + labelTD + `{{.T "email_label_reason"}}</td>` + valueTD + `{{.CancellationReason}}</td></tr>{{end}}
 {{template "cardClose" .}}
 {{template "ref" .}}
 {{end}}`)
@@ -135,14 +140,14 @@ var htmlRescheduleOrg = content(`{{define "content"}}
 {{end}}`)
 
 var htmlRescheduleHost = content(`{{define "content"}}
-<p style="margin:0 0 4px;">Hi {{.HostName}},</p>
-<p style="margin:0 0 20px;color:#52525b;">A booking has been rescheduled.</p>
+<p style="margin:0 0 4px;">{{.Tf "email_greeting" .HostName}}</p>
+<p style="margin:0 0 20px;color:#52525b;">{{.T "email_host_rescheduled_lead"}}</p>
 {{template "cardOpen" .}}
-<tr>` + labelTD + `Event</td><td style="padding:5px 0;font-weight:500;vertical-align:top;">{{.EventTypeName}}</td></tr>
-<tr>` + labelTD + `With</td>` + valueTD + `{{.OrganizerName}} &lt;{{.OrganizerEmail}}&gt;</td></tr>
-<tr><td style="color:#a1a1aa;padding:5px 0;width:84px;vertical-align:top;text-decoration:line-through;">Was</td><td style="padding:5px 0;vertical-align:top;color:#a1a1aa;text-decoration:line-through;">{{.PreviousStartFmt}}</td></tr>
-<tr>` + labelTD + `Now</td><td style="padding:5px 0;font-weight:500;vertical-align:top;">{{.WhenFmt}}</td></tr>
-{{if .LocationValue}}<tr>` + labelTD + `Location</td><td style="padding:5px 0;vertical-align:top;word-break:break-word;">{{.LocationValue}}</td></tr>{{end}}
+<tr>` + labelTD + `{{.T "email_label_event"}}</td><td style="padding:5px 0;font-weight:500;vertical-align:top;">{{.EventTypeName}}</td></tr>
+<tr>` + labelTD + `{{.T "email_label_with"}}</td>` + valueTD + `{{.OrganizerName}} &lt;{{.OrganizerEmail}}&gt;</td></tr>
+<tr><td style="color:#a1a1aa;padding:5px 0;width:84px;vertical-align:top;text-decoration:line-through;">{{.T "email_label_was"}}</td><td style="padding:5px 0;vertical-align:top;color:#a1a1aa;text-decoration:line-through;">{{.PreviousStartFmt}}</td></tr>
+<tr>` + labelTD + `{{.T "email_label_now"}}</td><td style="padding:5px 0;font-weight:500;vertical-align:top;">{{.WhenFmt}}</td></tr>
+{{if .LocationValue}}<tr>` + labelTD + `{{.T "email_label_location"}}</td><td style="padding:5px 0;vertical-align:top;word-break:break-word;">{{.LocationValue}}</td></tr>{{end}}
 {{template "cardClose" .}}
 {{template "ref" .}}
 {{end}}`)

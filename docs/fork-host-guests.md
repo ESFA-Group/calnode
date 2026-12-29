@@ -31,6 +31,7 @@ It depends on the booking's invite mode (`bookings.invite_delivery`):
   - Microsoft Graph: the PATCH notifies the new attendee.
 - **Fallback.** Calnode emails the guest their own confirmation with the `.ics` when the booking has no provider event, or when any event cannot take the attendee. That covers CalDAV, which has no `AttendeeAdder`, a disconnected host, and an API error. An invite from both is better than none.
 - **Calnode-sent.** Calnode emails the guest their confirmation with the `.ics`. It carries the booking's UID, so the later reschedule or cancellation `.ics` updates the same calendar entry.
+- **No invite (`none`).** The guest receives a confirmation email without an `.ics` attachment. The provider event stays guestless.
 
 The guest is added even if the invite fails. The response then carries a `warning`, and the
 Emails log shows the failed attempt, which can be resent.

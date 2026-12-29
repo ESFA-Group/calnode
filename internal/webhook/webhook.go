@@ -72,6 +72,8 @@ const (
 	FieldAmountPaid      = "amount_paid_cents"
 	FieldCurrency        = "amount_paid_currency"
 	FieldRSVPStatus      = "rsvp_status"
+	FieldInviteDelivery  = "invite_delivery"
+	FieldMetadata        = "metadata"
 	// Wisegrid fork: opt-in, never in defaultFields.
 	FieldLocationType = "location_type"
 	FieldHosts        = "hosts"
@@ -84,6 +86,10 @@ const (
 	FieldEmailRecipient = "email_recipient"
 )
 
+// FieldHoursBefore is not selectable: it describes the event (which reminder fired)
+// rather than the booking, so booking.reminder always carries it and nothing else does.
+const FieldHoursBefore = "hours_before"
+
 // AllFields is every selectable field, in payload order. Used to validate config
 // and (UI) to render the checkbox list.
 var AllFields = []string{
@@ -95,11 +101,16 @@ var AllFields = []string{
 	FieldPaymentStatus, FieldAmountPaid, FieldCurrency, FieldRSVPStatus,
 	FieldEmailKind, FieldEmailStatus, FieldEmailError, FieldEmailRecipient,
 	FieldLocationType, FieldHosts, FieldAttendees, FieldCreatedBy,
+	FieldInviteDelivery, FieldMetadata,
 }
 
 // defaultFields reproduces the original payload (no PII, no answers) so a webhook with no
 // field config (fields IS NULL) keeps its historical shape. Payment fields are included but
 // omitempty, so free bookings are byte-identical to before; only paid bookings gain them.
+// FieldInviteDelivery is opt-in for the same reason: every booking has a value, so adding
+// it here would change the payload of every unconfigured webhook. FieldMetadata is opt-in
+// too: it is data the embedding site chose to attach, and sending it to every existing
+// webhook would change their payloads.
 var defaultFields = []string{
 	FieldID, FieldEventTypeSlug, FieldHostID, FieldStartAt, FieldEndAt,
 	FieldStatus, FieldLocation, FieldCancelReason, FieldCreatedAt,
@@ -164,6 +175,10 @@ type BookingPayload struct {
 	EmailStatus    string `json:"email_status,omitempty"`
 	EmailError     string `json:"email_error,omitempty"`
 	EmailRecipient string `json:"email_recipient,omitempty"`
+	// HoursBefore is which configured reminder fired (the event type's hours_before);
+	// set on booking.reminder only, and always sent with it whatever the webhook's field
+	// selection, since a sender that fires at 24h and 2h has to tell them apart.
+	HoursBefore int `json:"hours_before,omitempty"`
 }
 
 type Service struct {
@@ -365,10 +380,16 @@ type enrichedBooking struct {
 	hosts                                   []map[string]any  // every booking_hosts seat, primary first
 	attendees                               []map[string]any  // every booking_attendees row, organizer first
 	createdBy                               map[string]string // nil when the booker made the booking
+	// inviteDelivery is who sent the booker's invite (calendar, calnode or none), read
+	// from the booking row so every event carries it without each caller passing it.
+	inviteDelivery string
+	// metadata is the integration data stored with the booking (migration 00082); nil
+	// when it has none.
+	metadata map[string]string
 }
 
 // enrich loads the data not carried in BookingPayload (host name/email, event-type
-// name, attendee identity, intake answers) from the booking row. Best-effort: any
+// name, attendee identity, intake answers, invite delivery, metadata) from the booking row. Best-effort: any
 // query failure simply leaves those fields empty. Queries are drained sequentially,
 // safe on the single-connection pool, and run before Enqueue opens its tx.
 func (s *Service) enrich(ctx context.Context, p BookingPayload) enrichedBooking {
@@ -377,12 +398,16 @@ func (s *Service) enrich(ctx context.Context, p BookingPayload) enrichedBooking 
 	if p.ID == "" {
 		return bd
 	}
+	var metadata sql.NullString
 	_ = s.db.QueryRowContext(ctx, `
-		SELECT COALESCE(et.name,''), COALESCE(u.name,''), COALESCE(u.email,'')
+		SELECT COALESCE(et.name,''), COALESCE(u.name,''), COALESCE(u.email,''), b.invite_delivery, b.metadata
 		FROM bookings b
 		JOIN event_types et ON et.id = b.event_type_id
 		JOIN users u ON u.id = b.host_id
-		WHERE b.id = ?`, p.ID).Scan(&bd.eventTypeName, &bd.hostName, &bd.hostEmail)
+		WHERE b.id = ?`, p.ID).Scan(&bd.eventTypeName, &bd.hostName, &bd.hostEmail, &bd.inviteDelivery, &metadata)
+	if metadata.Valid {
+		_ = json.Unmarshal([]byte(metadata.String), &bd.metadata)
+	}
 
 	_ = s.db.QueryRowContext(ctx, `
 		SELECT COALESCE(name,''), COALESCE(email,''), COALESCE(iana_timezone,'')
@@ -483,6 +508,7 @@ func buildData(bd enrichedBooking, fields []string) map[string]any {
 		FieldEmailError:      bd.core.EmailError,
 		FieldEmailRecipient:  bd.core.EmailRecipient,
 		FieldLocationType:    bd.locationType,
+		FieldInviteDelivery:  bd.inviteDelivery,
 	}
 	out := make(map[string]any, len(fields))
 	for _, f := range fields {
@@ -494,7 +520,12 @@ func buildData(bd enrichedBooking, fields []string) map[string]any {
 			out[f] = bd.createdBy
 		} else if f == FieldAmountPaid && bd.core.AmountPaidCents > 0 {
 			out[f] = bd.core.AmountPaidCents
+		} else if f == FieldMetadata && len(bd.metadata) > 0 {
+			out[f] = bd.metadata
 		}
+	}
+	if bd.core.HoursBefore > 0 {
+		out[FieldHoursBefore] = bd.core.HoursBefore
 	}
 	return out
 }
@@ -509,6 +540,32 @@ func buildData(bd enrichedBooking, fields []string) map[string]any {
 // admin. Matching is one query over the webhooks, so each webhook fires at most once
 // per event however many of those reasons apply to it.
 func (s *Service) Enqueue(ctx context.Context, event string, p BookingPayload, alsoUserIDs ...string) error {
+	return s.enqueue(ctx, event, p, "", alsoUserIDs...)
+}
+
+// EnqueueOnce is Enqueue for an event that a retried job may raise more than once.
+// Each delivery's ID is derived from the webhook ID and key instead of being random, and
+// is inserted with INSERT OR IGNORE, so a second call with the same key creates neither
+// a delivery nor a job for a webhook that already has one. The ID is also what receivers
+// see in X-Calnode-Delivery, so it stays stable for them too.
+func (s *Service) EnqueueOnce(ctx context.Context, event string, p BookingPayload, key string) error {
+	if key == "" {
+		return errors.New("webhook: EnqueueOnce needs a key")
+	}
+	return s.enqueue(ctx, event, p, key)
+}
+
+// deliveryIDFor derives a UUID-shaped delivery ID (version 5 bits, SHA-256 based) from
+// the webhook and the caller's key, so it fits wherever a random delivery ID does.
+func deliveryIDFor(webhookID, key string) string {
+	sum := sha256.Sum256([]byte(webhookID + "\x00" + key))
+	b := sum[:16]
+	b[6] = (b[6] & 0x0f) | 0x50
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+func (s *Service) enqueue(ctx context.Context, event string, p BookingPayload, key string, alsoUserIDs ...string) error {
 	owners := make([]any, 0, 1+len(alsoUserIDs))
 	if p.HostID != "" {
 		owners = append(owners, p.HostID)
@@ -607,12 +664,20 @@ func (s *Service) Enqueue(ctx context.Context, event string, p BookingPayload, a
 		}
 
 		deliveryID := uid.New()
+		insert := `INSERT INTO webhook_deliveries (id, webhook_id, booking_id, event, payload, status)
+			VALUES (?, ?, ?, ?, ?, 'pending')`
+		if key != "" {
+			deliveryID = deliveryIDFor(wh.id, key)
+			insert = `INSERT OR IGNORE INTO webhook_deliveries (id, webhook_id, booking_id, event, payload, status)
+			VALUES (?, ?, ?, ?, ?, 'pending')`
+		}
 		jobID := uid.New()
-		if _, err := tx.ExecContext(ctx, `
-			INSERT INTO webhook_deliveries (id, webhook_id, booking_id, event, payload, status)
-			VALUES (?, ?, ?, ?, ?, 'pending')`,
-			deliveryID, wh.id, bookingIDArg, event, string(payloadBytes)); err != nil {
+		res, err := tx.ExecContext(ctx, insert, deliveryID, wh.id, bookingIDArg, event, string(payloadBytes))
+		if err != nil {
 			return fmt.Errorf("webhook: insert delivery: %w", err)
+		}
+		if n, err := res.RowsAffected(); err == nil && n == 0 {
+			continue // EnqueueOnce: this webhook already has the delivery for key
 		}
 		jobPayload, _ := json.Marshal(map[string]string{"webhook_delivery_id": deliveryID})
 		if _, err := tx.ExecContext(ctx, `

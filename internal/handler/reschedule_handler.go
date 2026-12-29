@@ -71,7 +71,9 @@ func (h *Handler) RescheduleBooking(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	updated, err := h.bookingSvc.Reschedule(r.Context(), id, newStart, newEnd)
+	// "" = no availability override: REST does not accept one, and a normal move clears
+	// any that was recorded (see booking.Service.Reschedule).
+	updated, err := h.bookingSvc.Reschedule(r.Context(), id, newStart, newEnd, "")
 	if errors.Is(err, booking.ErrDoubleBooked) {
 		h.writeError(w, http.StatusConflict, "that time slot is no longer available")
 		return
@@ -102,11 +104,11 @@ func (h *Handler) RescheduleBooking(w http.ResponseWriter, r *http.Request) {
 // doesn't work for a host who must attend, 503 when a host's calendar couldn't be read
 // (a retry may succeed), 500 otherwise. Shared by the admin and manage-link reschedules.
 func (h *Handler) rescheduleTimeOK(ctx context.Context, w http.ResponseWriter, b *booking.Booking, newStart, newEnd time.Time, logTag string) bool {
-	err := h.validateRescheduleTime(ctx, b, newStart, newEnd)
+	_, err := h.validateRescheduleTime(ctx, b, newStart, newEnd, false)
 	switch {
 	case err == nil:
 		return true
-	case errors.Is(err, errSlotUnavailable):
+	case errors.Is(err, errSlotUnavailable), errors.Is(err, booking.ErrDoubleBooked):
 		h.writeError(w, http.StatusConflict, "that time slot is no longer available")
 	case errors.Is(err, errCalendarUnavailable):
 		h.writeError(w, http.StatusServiceUnavailable, errCalendarUnavailable.Error())

@@ -229,7 +229,7 @@ func mintingHostInvitee(ctx context.Context, gc *calendar.Service, userID, name,
 // attach/send the .ics itself.
 func (h *Handler) providerInvited(ctx context.Context, mode string, hosts []assignedHost) bool {
 	gc := h.getCal()
-	if gc == nil || mode == booking.InviteByCalnode {
+	if gc == nil || hostEventsGuestless(mode) {
 		return false
 	}
 	for _, host := range hosts {

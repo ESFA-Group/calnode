@@ -146,13 +146,17 @@ client SDK**, not Svelte.
 ## Languages (i18n) - data-driven, adding one touches no code
 
 Public surfaces (book.html, manage.html, embed.js, the four emails, calendar invite
-title/description) are translated. **NOT translated: the admin SPA, the LiveKit room**
-(`livekit-room.html`/`.js`, ~45 hardcoded strings - it has its own asset pipeline and shares
-no string plumbing with the Go templates), and admin-authored content (event names,
-descriptions, questions, custom email copy). Locale is resolved per request from
+title/description) are translated. The **admin SPA has its own separate catalog**
+(`frontend/src/lib/i18n/`, client-side, `en` + `fr` + `de` + `nl`, English fallback per key; only
+English is bundled, the others load when selected) — a
+different system from the booker locales here; see ARCHITECTURE §23. **NOT translated:
+the LiveKit room** (`livekit-room.html`/`.js`, ~45 hardcoded strings - it has its own
+asset pipeline and shares no string plumbing with the Go templates), and admin-authored
+content (event names, descriptions, questions, custom email copy). Locale is resolved per request from
 `Accept-Language` + a `?lang=` override + the operator's fallback setting
 (`internal/handler/i18n.go`), and the booker's locale is stored on the booking so later
-reminders match. Ships `en es fr fr-CA de it pt nl sv`. Full detail: ARCHITECTURE §23.
+reminders match. Ships `en es fr fr-CA de el it nl pl pt sv ru`, plus the opt-in
+`de-x-neutral` wording variant. Full detail: ARCHITECTURE §23.
 
 **Adding a locale = adding `internal/i18n/locales/<code>.json`.** Nothing else. `init()`
 globs the directory; the switcher, the fallback dropdown and the public API payload all read

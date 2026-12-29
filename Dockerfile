@@ -1,15 +1,23 @@
 # syntax=docker/dockerfile:1
 
+# Base images are pinned by digest (the multi-arch index, so every platform
+# resolves). The tag stays beside it for readers and for Dependabot, whose
+# docker entry bumps the digest when the tag moves.
+
 # ── Frontend build stage ───────────────────────────────────────────────────────
 # Built for the BUILD platform, not the target: the output is static JS/CSS that is
 # identical for every architecture. Without this pin a multi-arch build (buildx:
 # linux/amd64,linux/arm64) runs pnpm install and pnpm build a second time under QEMU
 # for arm64, which is slow and occasionally hangs for hours.
-FROM --platform=$BUILDPLATFORM node:22-alpine AS frontend-builder
+FROM --platform=$BUILDPLATFORM node:26-alpine@sha256:8996bb5821d62a8fd9bb27c1cb07462f3fdce6e47d640c6a881ead0b064ce216 AS frontend-builder
 
 # Pin pnpm to the version in package.json's `packageManager` field (not @latest)
 # so CI builds are reproducible and match the committed lockfile.
-RUN corepack enable && corepack prepare pnpm@10.32.1 --activate
+#
+# Installed with npm, not corepack: Node 25+ no longer bundles corepack, so
+# `corepack enable` fails on node:26-alpine with "corepack: not found". Installing
+# the pinned version directly keeps the same guarantee without that dependency.
+RUN npm install -g pnpm@10.32.1
 
 WORKDIR /app
 
@@ -24,7 +32,7 @@ RUN pnpm build
 # target arch; there is no reason for this stage to run under QEMU. Running it
 # emulated is what made a multi-arch build stall: the arm64 leg spent its time
 # interpreting the compiler instead of compiling.
-FROM --platform=$BUILDPLATFORM golang:1.27.2-alpine AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27.4-alpine@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS builder
 
 RUN apk add --no-cache ca-certificates wget
 
@@ -71,7 +79,7 @@ COPY LICENSE /LICENSE
 # No --platform pin: under buildx this defaults to the TARGET platform, which is
 # what we want (an arm64 final image for arm64 consumers). Only the two builder
 # stages above are pinned to BUILDPLATFORM.
-FROM alpine:3.24
+FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
 
 RUN apk add --no-cache ca-certificates tzdata
 

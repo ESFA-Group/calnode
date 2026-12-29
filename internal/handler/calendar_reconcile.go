@@ -6,7 +6,6 @@ import (
 	"net/url"
 	"time"
 
-	"github.com/calnode/calnode/internal/booking"
 	"github.com/calnode/calnode/internal/calendar"
 	"github.com/calnode/calnode/internal/i18n"
 )
@@ -249,7 +248,7 @@ func (h *Handler) reconcileCreations(ctx context.Context, gc *calendar.Service) 
 		guests := h.loadGuests(ctx, m.bookingID)
 		var invitees []calendar.Invitee
 		switch {
-		case m.inviteMode == booking.InviteByCalnode:
+		case hostEventsGuestless(m.inviteMode):
 			// guestless, like the original
 		case m.sharedOrganizer:
 			hosts, herr := h.assignedHosts(ctx, m.bookingID)

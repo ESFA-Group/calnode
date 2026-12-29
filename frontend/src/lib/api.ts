@@ -47,15 +47,28 @@ export type EventType = {
 	// duration on create; editable so a 45-minute meeting can still be offered on the hour.
 	slot_interval_minutes: number;
 	is_active: boolean;
-	is_public: boolean;
+	visibility: 'public' | 'unlisted' | 'private' | 'internal';
 	/** Show already-booked times struck through on the booking page instead of hiding
 	 *  them. Off by default: the slots endpoint is public, so this makes the host's
 	 *  booked hours visible to anyone with the link. */
 	show_taken_slots: boolean;
+	/** List the attendee's intake answers in each host's new-booking email. Off by
+	 *  default; never added to the attendee's emails or the calendar event. */
+	answers_in_host_email: boolean;
+	/** Where the booking page sends the booker after a confirmed booking (absolute https,
+	 *  no credentials). Absent/null = no redirect. The embed widget only offers it as a
+	 *  "Continue" button that opens a new tab. */
+	redirect_url?: string | null;
+	/** Append ?booking_id=<id> to redirect_url. */
+	redirect_with_booking_id: boolean;
+	/** Show the next free time above the booking page's time list, as a button that
+	 *  opens that day. Off by default. */
+	show_next_available: boolean;
 	/** Who sends the booker's calendar invite. 'calendar': each host's connected calendar,
 	 *  from the host's own address. 'calnode': Calnode's own invite, from the email sender
-	 *  in Settings → Email, so no host's personal address reaches the booker. */
-	invite_delivery: 'calendar' | 'calnode';
+	 *  in Settings → Email, so no host's personal address reaches the booker. 'none': no
+	 *  invite from either; the hosts' events are guestless, for integrations that send their own. */
+	invite_delivery: 'calendar' | 'calnode' | 'none';
 	/** Whether Calnode can currently send invites (a sender and working email). Only
 	 *  returned on the single event type GET. */
 	invite_sender_ready?: boolean;
@@ -84,9 +97,13 @@ export type EventType = {
 	rr_strategy: 'even' | 'soonest' | 'priority';
 	/** True when archived — hidden from the default list, is_active forced off. Reversible. */
 	archived?: boolean;
-	/** True if the current user owns this event type; false if they only host it (read-only). */
+	/** True if the current user owns this event type; false if they host it, or are an admin viewing someone else's. */
 	owned?: boolean;
-	/** Owner identity, returned only when the viewer is a read-only host. */
+	/** True if the current user may edit it (the owner, or any admin); false = read-only host. */
+	can_edit?: boolean;
+	/** The user the event type belongs to; its availability and calendar/Zoom connections are theirs. */
+	owner_id?: string;
+	/** Owner identity, returned when the viewer is not the owner. */
 	owner_name?: string;
 	owner_email?: string;
 };
@@ -105,10 +122,13 @@ export type Question = {
 	id: string;
 	event_type_id: string;
 	label: string;
-	type: 'text' | 'select' | 'checkbox';
+	type: 'text' | 'select' | 'checkbox' | 'phone';
 	options?: string[];
 	required: boolean;
 	position: number;
+	/** Phone questions: prepended to a number typed without an international prefix
+	 *  ("+48"). The answer is stored in E.164. */
+	default_country_code?: string;
 };
 
 export type Booking = {
@@ -127,6 +147,8 @@ export type Booking = {
 	amount_paid_currency?: string;
 	/** The booker's RSVP to a Calnode-sent invite; absent until an answer arrives. */
 	rsvp_status?: 'accepted' | 'declined' | 'tentative';
+	/** Who sent the booker's calendar invite, fixed when the booking was made. */
+	invite_delivery?: 'calendar' | 'calnode' | 'none';
 	/** The booker's confirmation was not delivered (failed after retry, or bounced). */
 	confirm_failed?: boolean;
 };

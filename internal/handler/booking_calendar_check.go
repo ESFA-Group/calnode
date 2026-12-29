@@ -12,6 +12,7 @@ import (
 
 	"golang.org/x/oauth2"
 
+	"github.com/calnode/calnode/internal/booking"
 	"github.com/calnode/calnode/internal/calendar"
 	"github.com/calnode/calnode/internal/slots"
 )
@@ -132,28 +133,64 @@ func clearHosts(ids []string, conflicts []staffConflict) (clear []string, busy, 
 	return clear, busy, unchecked
 }
 
-// seatPublicBooking decides who a public booking (booking page, widget, assistant, MCP)
-// seats at [start, end): the routing's pools (resolveBookingHostPool), narrowed by one
-// hostConflicts pass over every host involved. Every mandatory host - round-robin's
-// fixed hosts, or every host of any other mode - must be clear; a round-robin keeps the
-// clear rotation hosts for booking.Create to pick from; optional hosts are kept only
-// when clear. Errors: errNoHostAvailable, errSlotUnavailable, errCalendarUnavailable (a
-// calendar that decides the booking could not be read), or a wrapped internal error.
-//
-// Fail-closed only where attendance is mandatory: an unreadable calendar on a rotation
-// or optional host just takes that host out of consideration, so one revoked token
-// doesn't block every booking on a team.
-func (h *Handler) seatPublicBooking(ctx context.Context, et *bookableEventType, start, end time.Time) (candidates, required, optional []string, err error) {
+// bookingSeatSelection is the verified host pool. The fallback consists only of
+// out-of-hours rotation hosts who are otherwise free, reserved for an authorized override
+// if the first pool fills up before the transactional create.
+type bookingSeatSelection struct {
+	candidates, required, optional, fallback []string
+	overridden                               bool
+}
+
+// errHostBusy is an actual conflict, which skip_availability may never waive.
+var errHostBusy = fmt.Errorf("%w: a host is busy", errSlotUnavailable)
+
+// seatConflictError diagnoses a pool with no clear seats or a mandatory host that cannot
+// attend. Preserve the distinction between an hours refusal, a collision and uncertainty.
+func seatConflictError(ids []string, conflicts []staffConflict) error {
+	if _, busy, unchecked := clearHosts(ids, conflicts); !busy && unchecked {
+		return errCalendarUnavailable
+	}
+	for _, c := range conflicts {
+		if slices.Contains(ids, c.HostID) {
+			switch c.Kind {
+			case "booking":
+				return booking.ErrDoubleBooked
+			case "calendar", "unavailable":
+				return errHostBusy
+			}
+		}
+	}
+	return errSlotUnavailable
+}
+
+// seatPublicBooking decides who a new public booking seats. Every mandatory host must
+// attend, round robin picks a free rotation host and optional hosts never block a booking.
+func (h *Handler) seatPublicBooking(ctx context.Context, et *bookableEventType, start, end time.Time, skipAvailability bool) (bookingSeatSelection, error) {
 	hosts, err := h.resolveEventTypeHosts(ctx, et.ID)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("resolve event-type hosts: %w", err)
+		return bookingSeatSelection{}, fmt.Errorf("resolve event-type hosts: %w", err)
 	}
-	candidates, required, optional = resolveBookingHostPool(hosts, et.RoutingMode)
+	candidates, required, optional := resolveBookingHostPool(hosts, et.RoutingMode)
+	return h.selectBookingHosts(ctx, et, candidates, required, optional, start, end, "", skipAvailability)
+}
+
+// selectBookingHosts evaluates hostConflicts once for all affected hosts, including on
+// reschedule. The authorized MCP override waives the booking window and working hours
+// alone. It never waives a booking, an unavailable block or a busy/unreadable calendar,
+// and never includes an unavailable optional host. Round robin prefers in-hours seats.
+func (h *Handler) selectBookingHosts(ctx context.Context, et *bookableEventType, candidates, required, optional []string, start, end time.Time, excludeBookingID string, skipAvailability bool) (bookingSeatSelection, error) {
+	var selection bookingSeatSelection
 	if len(candidates) == 0 {
-		return nil, nil, nil, errNoHostAvailable
+		return selection, errNoHostAvailable
 	}
 	if !withinBookingWindow(et, start) {
-		return nil, nil, nil, errSlotUnavailable
+		if !skipAvailability {
+			return selection, errSlotUnavailable
+		}
+		if startInPast(start) {
+			return selection, errStartInPast
+		}
+		selection.overridden = true
 	}
 	var everyone []string
 	for _, id := range slices.Concat(required, candidates, optional) {
@@ -161,31 +198,46 @@ func (h *Handler) seatPublicBooking(ctx context.Context, et *bookableEventType, 
 			everyone = append(everyone, id)
 		}
 	}
-	conflicts, err := h.hostConflicts(ctx, et.ID, everyone, start, end, "")
+	conflicts, err := h.hostConflicts(ctx, et.ID, everyone, start, end, excludeBookingID)
 	if err != nil {
-		return nil, nil, nil, fmt.Errorf("check hosts: %w", err)
+		return selection, fmt.Errorf("check hosts: %w", err)
 	}
-
+	allowed := conflicts
+	if skipAvailability {
+		allowed = slices.DeleteFunc(slices.Clone(conflicts), func(c staffConflict) bool { return c.Kind == "outside_hours" })
+	}
 	mandatory := required
 	if et.RoutingMode != "round_robin" {
-		mandatory = candidates // resolveBookingHostPool leaves required empty here
+		mandatory = candidates
 	}
-	if _, busy, unchecked := clearHosts(mandatory, conflicts); busy {
-		return nil, nil, nil, errSlotUnavailable
-	} else if unchecked {
-		return nil, nil, nil, errCalendarUnavailable
+	if clear, _, _ := clearHosts(mandatory, allowed); len(clear) != len(mandatory) {
+		return selection, seatConflictError(mandatory, allowed)
 	}
+	if clear, _, _ := clearHosts(mandatory, conflicts); len(clear) != len(mandatory) {
+		selection.overridden = true
+	}
+	selection.candidates, selection.required = candidates, required
 	if et.RoutingMode == "round_robin" {
-		var unchecked bool
-		if candidates, _, unchecked = clearHosts(candidates, conflicts); len(candidates) == 0 {
-			if unchecked {
-				return nil, nil, nil, errCalendarUnavailable // nobody verified free, someone unknown
+		inHours, _, unchecked := clearHosts(candidates, conflicts)
+		if skipAvailability {
+			eligible, _, unknown := clearHosts(candidates, allowed)
+			selection.fallback = slices.DeleteFunc(eligible, func(id string) bool { return slices.Contains(inHours, id) })
+			unchecked = unknown
+		}
+		selection.candidates = inHours
+		if len(inHours) == 0 {
+			if len(selection.fallback) > 0 {
+				selection.candidates, selection.fallback = selection.fallback, nil
+				selection.overridden = true
+			} else if unchecked {
+				return selection, errCalendarUnavailable
+			} else {
+				return selection, seatConflictError(candidates, allowed)
 			}
-			return nil, nil, nil, errSlotUnavailable
 		}
 	}
-	optional, _, _ = clearHosts(optional, conflicts)
-	return candidates, required, optional, nil
+	selection.optional, _, _ = clearHosts(optional, conflicts)
+	return selection, nil
 }
 
 // calendarFreeAt reports whether userID's external calendars are free for the whole

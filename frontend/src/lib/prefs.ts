@@ -2,6 +2,7 @@ import { writable, get } from 'svelte/store';
 import type { User } from './api';
 import { DateTime } from 'luxon';
 import { resolveZone, zoneLabel, zoneOffset } from './timezones';
+import { localeTag, weekdayName } from './i18n';
 
 export interface UserPrefs {
 	timezone: string;
@@ -39,7 +40,7 @@ function fmtDatePart(dt: DateTime, format: 'dmy' | 'mdy' | 'ymd'): string {
 }
 
 function fmtTimePart(dt: DateTime, p: UserPrefs): string {
-	return dt.toFormat(p.time_format === '24h' ? 'HH:mm' : 'h:mm a');
+	return dt.setLocale(localeTag()).toFormat(p.time_format === '24h' ? 'HH:mm' : 'h:mm a');
 }
 
 /** Date and time in the user's profile time zone (not the browser's). */
@@ -83,4 +84,7 @@ export function profileZone(p: UserPrefs = get(prefs)): string {
 	return zoneOf(p);
 }
 
-export const WEEK_DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+/** Localized weekday names (Sunday = 0). Pass `$t` from a component so they update with the locale. */
+export function weekDays(translateFn?: (key: string) => string): string[] {
+	return [0, 1, 2, 3, 4, 5, 6].map((i) => weekdayName(i, translateFn));
+}

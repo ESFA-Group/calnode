@@ -439,7 +439,7 @@ func (h *Handler) staffCalendarBookings(ctx context.Context, hostIDs []string, f
 
 // --- POST /v1/staff/bookings ----------------------------------------------------------
 
-// loadStaffEventType is loadBookableEventType by id without the is_public gate: staff
+// loadStaffEventType is loadBookableEventType by id without the public visibility gate: staff
 // book unlisted event types too. Inactive and archived ones stay unbookable.
 func (h *Handler) loadStaffEventType(ctx context.Context, id string) (*bookableEventType, string, error) {
 	var slug string
@@ -557,6 +557,7 @@ func (h *Handler) CreateStaffBooking(w http.ResponseWriter, r *http.Request) {
 		Language    string       `json:"language"`
 		Guests      []staffGuest `json:"guests"`
 		Conference  string       `json:"conference"`
+		Phone       string       `json:"phone"`
 		Force       bool         `json:"force"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -634,8 +635,22 @@ func (h *Handler) CreateStaffBooking(w http.ResponseWriter, r *http.Request) {
 		locValue = *et.LocationValue
 	}
 	if !applyConferenceChoice(et, strings.TrimSpace(req.Conference), &locValue) {
-		h.writeError(w, http.StatusBadRequest, "conference must be google_meet or teams, and offered by this event type")
+		h.writeError(w, http.StatusBadRequest, "conference must be one of the platforms offered by this event type")
 		return
+	}
+
+	if et.LocationType == phoneOutboundLocation {
+		phone := strings.TrimSpace(req.Phone)
+		if phone == "" {
+			h.writeError(w, http.StatusBadRequest, loc.T("err_phone_required"))
+			return
+		}
+		if len(phone) > 40 || !validPhone(phone) {
+			h.writeError(w, http.StatusBadRequest, "invalid telephone number")
+			return
+		}
+		et.LocationType = "phone"
+		locValue = "tel:" + phone
 	}
 
 	if c := pastConflict(start); c != nil {
@@ -804,7 +819,7 @@ func (h *Handler) MoveStaffBooking(w http.ResponseWriter, r *http.Request) {
 	if req.Force {
 		move = h.bookingSvc.RescheduleAllowOverlap
 	}
-	updated, err := move(ctx, b.ID, start, end)
+	updated, err := move(ctx, b.ID, start, end, "")
 	switch {
 	case errors.Is(err, booking.ErrDoubleBooked) && req.Force:
 		h.writeConflicts(w, sameStartConflict(b.HostID, h.userName(ctx, b.HostID)))

@@ -116,12 +116,12 @@ func TestBookPage_privateEventType_returns404(t *testing.T) {
 	slug, _ := seedEventTypeHTTP(t, h, apiKey)
 
 	// Make the event type private.
-	patchReq := authReq(http.MethodPatch, "/v1/event-types/"+slug, `{"is_public":false}`, apiKey)
+	patchReq := authReq(http.MethodPatch, "/v1/event-types/"+slug, `{"visibility":"private"}`, apiKey)
 	patchReq.SetPathValue("slug", slug)
 	patchRec := httptest.NewRecorder()
 	h.RequireAuth(h.PatchEventType)(patchRec, patchReq)
 	if patchRec.Code != http.StatusOK {
-		t.Fatalf("patch is_public=false: got %d — %s", patchRec.Code, patchRec.Body.String())
+		t.Fatalf("patch visibility=private: got %d — %s", patchRec.Code, patchRec.Body.String())
 	}
 
 	req := httptest.NewRequest(http.MethodGet, "/book/"+slug, nil)
@@ -146,6 +146,7 @@ func TestBookPage_locationLabels(t *testing.T) {
 		{"google_meet", "https://meet.google.com/abc-defg-hij", "Google Meet"},
 		{"teams", "https://teams.microsoft.com/l/meetup-join/x", "Microsoft Teams"},
 		{"phone", "+1 555 123 4567", "Phone Call"},
+		{"phone_outbound", "", "Phone Call (we"}, // the attendee gives the number at booking
 		{"in_person", "123 Main St", "123 Main St"},
 		{"in_person", "", "In Person"}, // in-person value stays optional
 		{"custom_video", "https://example.com/room", "Video Call"},

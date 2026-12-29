@@ -9,14 +9,15 @@ import (
 
 	"github.com/calnode/calnode/internal/booking"
 	"github.com/calnode/calnode/internal/db"
+	"github.com/calnode/calnode/internal/mailer"
 	"github.com/calnode/calnode/internal/uid"
 )
 
 const (
-	defaultMsgConfirmation = "Looking forward to our meeting! Feel free to reply if you have any questions beforehand."
-	defaultMsgCancellation = "Apologies for the cancellation. You're welcome to rebook at any time."
-	defaultMsgReschedule   = "Apologies for the change — looking forward to connecting at the new time!"
-	defaultMsgReminder     = "Please reach out if you need to make any last-minute changes."
+	defaultMsgConfirmation = mailer.DefaultNoteConfirmation
+	defaultMsgCancellation = mailer.DefaultNoteCancellation
+	defaultMsgReschedule   = mailer.DefaultNoteReschedule
+	defaultMsgReminder     = mailer.DefaultNoteReminder
 )
 
 type eventTypeJSON struct {
@@ -42,9 +43,23 @@ type eventTypeJSON struct {
 	// instead of omitting them. Off by default: the slots endpoint is public, so this
 	// makes the host's booked hours legible to anyone with the link (#19).
 	ShowTakenSlots bool `json:"show_taken_slots"`
+	// AnswersInHostEmail lists the attendee's intake answers in the host's new-booking
+	// email. Off by default: answers are often the sensitive part of a booking, and only
+	// the host's own email carries them, never the attendee's or the calendar event (#264).
+	AnswersInHostEmail bool `json:"answers_in_host_email"`
+	// RedirectURL is where the booking page sends the booker after a confirmed booking
+	// (nil = no redirect; the page shows its own final confirmation). Absolute https, no
+	// credentials: validRedirectURL. RedirectWithBookingID appends ?booking_id=. (#268)
+	RedirectURL           *string `json:"redirect_url"`
+	RedirectWithBookingID bool    `json:"redirect_with_booking_id"`
+	// ShowNextAvailable shows the next free time above the booking page's time list, as a
+	// button that opens that day. Off by default (#254).
+	ShowNextAvailable bool `json:"show_next_available"`
 	// InviteDelivery is who sends the booker's calendar invite: "calendar" (each host's
-	// connected calendar, from the host's own address) or "calnode" (Calnode's own .ics,
-	// from the instance sender, so no host address reaches the booker). See migration 00068.
+	// connected calendar, from the host's own address), "calnode" (Calnode's own .ics,
+	// from the instance sender, so no host address reaches the booker) or "none" (no one:
+	// guestless host events and no .ics, for integrations that send their own invite).
+	// See migrations 00068 and 00071.
 	InviteDelivery string `json:"invite_delivery"`
 	// Fork (migration 90001): additional guests the booker may add (0 = none), whether
 	// the booker may pick Meet or Teams, and the zone provider invites are written in.
@@ -54,12 +69,15 @@ type eventTypeJSON struct {
 	// ConferenceOptions (fork, migration 90006): the platforms offered to the booker beside
 	// LocationType, as stored. The booker sees them only when LocationType is a platform.
 	ConferenceOptions []string `json:"conference_options"`
-	IsPublic          bool     `json:"is_public"`
-	CreatedAt         string   `json:"created_at"`
-	MsgConfirmation   *string  `json:"msg_confirmation"`
-	MsgCancellation   *string  `json:"msg_cancellation"`
-	MsgReschedule     *string  `json:"msg_reschedule"`
-	MsgReminder       *string  `json:"msg_reminder"`
+	// Visibility is how the type is exposed: public / unlisted / private (and
+	// internal, once step 2 lands). See visibility.go for the single definition of
+	// what each state means. Replaces the old is_public boolean (#272).
+	Visibility      Visibility `json:"visibility"`
+	CreatedAt       string     `json:"created_at"`
+	MsgConfirmation *string    `json:"msg_confirmation"`
+	MsgCancellation *string    `json:"msg_cancellation"`
+	MsgReschedule   *string    `json:"msg_reschedule"`
+	MsgReminder     *string    `json:"msg_reminder"`
 	// MsgGreeting overrides the conversational assistant's opening line for this event
 	// type. Unlike the Msg* fields above, nil/empty means "no override" — the assistant
 	// falls back to the locale-keyed default greeting, not a fixed English seed.
@@ -75,10 +93,20 @@ type eventTypeJSON struct {
 	// list, with is_active forced off so it stops taking bookings. Reversible.
 	Archived bool `json:"archived"`
 	// Owned is true when the requesting user owns this event type; false when they
-	// only see it as an assigned host (read-only — only the owner can edit).
+	// see it as an assigned host, or as an admin looking at someone else's.
 	Owned bool `json:"owned"`
-	// OwnerName/OwnerEmail identify the owner so a read-only host knows who to
-	// contact for changes. Populated only for the host (read-only) GET case.
+	// CanEdit is true when the requesting user may change this event type: its owner,
+	// or any admin. False means read-only (an assigned host). Owned alone no longer
+	// answers that question, since an admin can edit event types they do not own.
+	CanEdit bool `json:"can_edit"`
+	// OwnerID is the user the event type belongs to (event_types.user_id). Per-owner
+	// resources - availability, calendar and Zoom connections - are that user's, also
+	// when an admin is the one editing.
+	OwnerID string `json:"owner_id"`
+	// OwnerName/OwnerEmail identify the owner on the GET and list responses when the
+	// requesting user is not the owner, so a read-only host knows who to contact for
+	// changes and an admin can see whose event type they are looking at. PATCH and
+	// duplicate responses leave them empty.
 	OwnerName  string `json:"owner_name,omitempty"`
 	OwnerEmail string `json:"owner_email,omitempty"`
 	// InviteSenderReady reports, on the single-event-type GET, whether Calnode can
@@ -100,9 +128,10 @@ func scanEventType(s rowScanner) (*eventTypeJSON, error) {
 // pointers (e.g. the computed `owned` column from the list/get queries).
 func scanEventTypeRow(s rowScanner, trailing ...any) (*eventTypeJSON, error) {
 	var et eventTypeJSON
-	var desc, locVal, msgConf, msgCancel, msgResched, msgRemind, msgGreeting sql.NullString
+	var desc, locVal, msgConf, msgCancel, msgResched, msgRemind, msgGreeting, redirectURL sql.NullString
 	var subjConf, subjCancel, subjResched, subjRemind sql.NullString
-	var isActive, isPublic, showTaken int
+	var isActive, showTaken, showNext, answersInHostEmail, redirectWithID int
+	var visibilityRaw string
 	var confOpts string
 
 	dests := []any{
@@ -112,11 +141,12 @@ func scanEventTypeRow(s rowScanner, trailing ...any) (*eventTypeJSON, error) {
 		&et.RoutingMode, &et.RRStrategy,
 		&et.BufferBeforeMinutes, &et.BufferAfterMinutes,
 		&et.MinNoticeMinutes, &et.MaxFutureDays, &et.MaxActiveBookings,
-		&isActive, &isPublic, &showTaken, &et.CreatedAt,
+		&isActive, &visibilityRaw, &showTaken, &showNext, &et.CreatedAt,
 		&msgConf, &msgCancel, &msgResched, &msgRemind, &msgGreeting,
 		&subjConf, &subjCancel, &subjResched, &subjRemind,
 		&et.PriceCents, &et.Currency, &et.InviteDelivery, &et.DisplayOrder,
 		&et.MaxGuests, &et.AllowConferenceChoice, &et.InviteTimezone, &confOpts,
+		&answersInHostEmail, &redirectURL, &redirectWithID,
 	}
 	dests = append(dests, trailing...)
 	err := s.Scan(dests...)
@@ -135,8 +165,14 @@ func scanEventTypeRow(s rowScanner, trailing ...any) (*eventTypeJSON, error) {
 	et.ConferenceOptions = parseConferenceOptions(confOpts)
 	et.AllowConferenceChoice = effectiveConferenceOptions(confOpts, et.LocationType) != nil
 	et.IsActive = isActive != 0
-	et.IsPublic = isPublic != 0
+	et.Visibility = parseVisibility(visibilityRaw)
 	et.ShowTakenSlots = showTaken != 0
+	et.AnswersInHostEmail = answersInHostEmail != 0
+	if redirectURL.Valid && redirectURL.String != "" {
+		et.RedirectURL = &redirectURL.String
+	}
+	et.RedirectWithBookingID = redirectWithID != 0
+	et.ShowNextAvailable = showNext != 0
 	if msgConf.Valid {
 		et.MsgConfirmation = &msgConf.String
 	}
@@ -174,34 +210,72 @@ const etColumns = `id, slug, name, description,
 	routing_mode, rr_strategy,
 	buffer_before_minutes, buffer_after_minutes,
 	min_notice_minutes, max_future_days, max_active_bookings,
-	is_active, is_public, show_taken_slots, created_at,
+	is_active, visibility, show_taken_slots, show_next_available, created_at,
 	msg_confirmation, msg_cancellation, msg_reschedule, msg_reminder, msg_greeting,
 	subj_confirmation, subj_cancellation, subj_reschedule, subj_reminder,
 	price_cents, currency, invite_delivery, display_order,
-	max_guests, allow_conference_choice, invite_timezone, conference_options`
+	max_guests, allow_conference_choice, invite_timezone, conference_options,
+	answers_in_host_email, redirect_url, redirect_with_booking_id`
 
-// selectETCols fetches a single owner-scoped event type (no `owned` column).
+// selectETCols fetches a single event type without the caller-relative columns.
 const selectETCols = "SELECT " + etColumns + " FROM event_types"
 
+// etOwnerColumns are the trailing columns the list and get queries add after
+// etColumns, scanned by scanEventTypeWithOwner.
+const etOwnerColumns = `, user_id,
+	(SELECT name FROM users WHERE id = event_types.user_id) AS owner_name,
+	(SELECT email FROM users WHERE id = event_types.user_id) AS owner_email,
+	(archived_at IS NOT NULL) AS archived`
+
 // listEventTypesQuery returns every event type the user owns OR is an assigned
-// host on, with an `owned` flag (the owner is also seeded into event_type_hosts,
-// so ownership is keyed on event_types.user_id, not host membership).
-const listEventTypesQuery = "SELECT " + etColumns + `, (user_id = ?) AS owned,
-	(archived_at IS NOT NULL) AS archived
+// host on (the owner is also seeded into event_type_hosts, so ownership is keyed on
+// event_types.user_id, not host membership). The first parameter widens it to every
+// event type on the instance; ListEventTypes sets it only for an admin asking for
+// ?scope=all.
+const listEventTypesQuery = "SELECT " + etColumns + etOwnerColumns + `
 FROM event_types
-WHERE user_id = ?
+WHERE ? = 1
+   OR user_id = ?
    OR id IN (SELECT event_type_id FROM event_type_hosts WHERE user_id = ?)
 ORDER BY created_at`
 
-// getEventTypeQuery fetches one event type by slug if the user owns it or hosts
-// it, with the `owned` flag and the owner's name/email (so a read-only host knows
-// who to contact for changes).
-const getEventTypeQuery = "SELECT " + etColumns + `, (user_id = ?) AS owned,
-	(SELECT name FROM users WHERE id = event_types.user_id) AS owner_name,
-	(SELECT email FROM users WHERE id = event_types.user_id) AS owner_email,
-	(archived_at IS NOT NULL) AS archived
+// getEventTypeQuery fetches one event type by slug if the user owns it, hosts it, or
+// is an admin (the first parameter), with the owner's id, name and email.
+const getEventTypeQuery = "SELECT " + etColumns + etOwnerColumns + `
 FROM event_types
-WHERE slug = ? AND (user_id = ? OR id IN (SELECT event_type_id FROM event_type_hosts WHERE user_id = ?))`
+WHERE slug = ? AND (? = 1 OR user_id = ? OR id IN (SELECT event_type_id FROM event_type_hosts WHERE user_id = ?))`
+
+// scanEventTypeWithOwner scans a row of listEventTypesQuery or getEventTypeQuery and
+// fills the fields that describe the event type relative to the caller.
+func scanEventTypeWithOwner(s rowScanner, user AuthUser) (*eventTypeJSON, error) {
+	var ownerID, ownerName, ownerEmail string
+	var archived int
+	et, err := scanEventTypeRow(s, &ownerID, &ownerName, &ownerEmail, &archived)
+	if et == nil || err != nil {
+		return et, err
+	}
+	et.Archived = archived != 0
+	et.setOwnership(user, ownerID)
+	if !et.Owned {
+		et.OwnerName, et.OwnerEmail = ownerName, ownerEmail
+	}
+	return et, nil
+}
+
+// setOwnership fills owner_id, owned and can_edit for the requesting user.
+func (et *eventTypeJSON) setOwnership(user AuthUser, ownerID string) {
+	et.OwnerID = ownerID
+	et.Owned = ownerID == user.ID
+	et.CanEdit = canManageEventType(user, ownerID)
+}
+
+// boolArg binds a Go bool as SQLite's 0/1 for the `? = 1` switches above.
+func boolArg(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
 
 // loadReminders fetches the hours_before list for an event type and sets et.Reminders.
 func (h *Handler) loadReminders(ctx context.Context, etID string, et *eventTypeJSON) error {
@@ -246,7 +320,12 @@ func (h *Handler) CreateEventType(w http.ResponseWriter, r *http.Request) {
 		MaxActiveBookings   *int    `json:"max_active_bookings"`
 		AllowPhoneCall      *bool   `json:"allow_phone_call"`
 		ShowTakenSlots      *bool   `json:"show_taken_slots"`
+		AnswersInHostEmail  *bool   `json:"answers_in_host_email"`
+		ShowNextAvailable   *bool   `json:"show_next_available"`
 		InviteDelivery      *string `json:"invite_delivery"`
+		Visibility          *string `json:"visibility"`
+		RedirectURL         *string `json:"redirect_url"`
+		RedirectWithID      *bool   `json:"redirect_with_booking_id"`
 		forkEventTypeFields
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -338,11 +417,38 @@ func (h *Handler) CreateEventType(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// Off unless asked for, for the same reason: intake answers leave Calnode in an
+	// email, so that is chosen per event type (#264).
+	answersInHostEmail := req.AnswersInHostEmail != nil && *req.AnswersInHostEmail
+	var redirectURL any // NULL unless a non-empty, valid URL was given
+	if req.RedirectURL != nil {
+		v, ok := validRedirectURL(*req.RedirectURL)
+		if !ok {
+			h.writeError(w, http.StatusBadRequest, errRedirectURL)
+			return
+		}
+		if v != "" {
+			redirectURL = v
+		}
+	}
+	redirectWithID := req.RedirectWithID != nil && *req.RedirectWithID
+	showNext := 0
+	if req.ShowNextAvailable != nil && *req.ShowNextAvailable {
+		showNext = 1
+	}
+	visibility := VisibilityPublic
+	if req.Visibility != nil {
+		visibility = Visibility(*req.Visibility)
+		if !visibility.settable() {
+			h.writeError(w, http.StatusBadRequest, "visibility must be 'public', 'unlisted' or 'private'")
+			return
+		}
+	}
 	inviteDelivery := booking.InviteByCalendar
 	if req.InviteDelivery != nil {
 		mode, ok := normalizeInviteDelivery(*req.InviteDelivery)
 		if !ok {
-			h.writeError(w, http.StatusBadRequest, "invite_delivery must be 'calendar' or 'calnode'")
+			h.writeError(w, http.StatusBadRequest, "invite_delivery must be 'calendar', 'calnode' or 'none'")
 			return
 		}
 		if mode == booking.InviteByCalnode && !h.inviteSenderReady(r.Context()) {
@@ -366,13 +472,15 @@ func (h *Handler) CreateEventType(w http.ResponseWriter, r *http.Request) {
 		  (id, user_id, slug, name, description, duration_minutes,
 		   slot_interval_minutes, location_type, location_value, allow_phone_call,
 		   routing_mode, buffer_before_minutes, buffer_after_minutes,
-		   min_notice_minutes, max_future_days, max_active_bookings, show_taken_slots, invite_delivery,
-		   msg_confirmation, msg_cancellation, msg_reschedule, msg_reminder, display_order)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		   min_notice_minutes, max_future_days, max_active_bookings, show_taken_slots, show_next_available, invite_delivery,
+		   visibility, msg_confirmation, msg_cancellation, msg_reschedule, msg_reminder, display_order,
+		   answers_in_host_email, redirect_url, redirect_with_booking_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id, user.ID, req.Slug, req.Name, req.Description,
 		req.DurationMinutes, slotInterval, locType, req.LocationValue, req.AllowPhoneCall != nil && *req.AllowPhoneCall,
-		routingMode, bufBefore, bufAfter, minNotice, maxFuture, maxActive, showTaken, inviteDelivery,
-		defaultMsgConfirmation, defaultMsgCancellation, defaultMsgReschedule, defaultMsgReminder, req.DisplayOrder)
+		routingMode, bufBefore, bufAfter, minNotice, maxFuture, maxActive, showTaken, showNext, inviteDelivery,
+		string(visibility), defaultMsgConfirmation, defaultMsgCancellation, defaultMsgReschedule, defaultMsgReminder, req.DisplayOrder,
+		answersInHostEmail, redirectURL, redirectWithID)
 	if err != nil {
 		if db.IsUniqueViolation(err) {
 			h.writeError(w, http.StatusConflict, "slug already in use")
@@ -416,15 +524,21 @@ func (h *Handler) CreateEventType(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	et.Owned = true // the creator owns it
+	et.setOwnership(user, user.ID) // the creator owns it
 	h.writeJSON(w, http.StatusCreated, et)
 }
 
 // ListEventTypes handles GET /v1/event-types.
+//
+// By default it lists the event types the caller owns or hosts, for admins too, so an
+// admin's own list stays their own. ?scope=all widens it to every event type on the
+// instance, gated exactly like GET /v1/bookings?scope=all: honoured for an admin,
+// silently ignored for anyone else, so a member cannot use it to escalate.
 func (h *Handler) ListEventTypes(w http.ResponseWriter, r *http.Request) {
 	user, _ := userFromContext(r.Context())
+	all := r.URL.Query().Get("scope") == "all" && user.IsAdmin
 
-	rows, err := h.db.QueryContext(r.Context(), listEventTypesQuery, user.ID, user.ID, user.ID)
+	rows, err := h.db.QueryContext(r.Context(), listEventTypesQuery, boolArg(all), user.ID, user.ID)
 	if err != nil {
 		h.logger.ErrorContext(r.Context(), "list event types", "error", err)
 		h.writeError(w, http.StatusInternalServerError, "internal error")
@@ -434,15 +548,12 @@ func (h *Handler) ListEventTypes(w http.ResponseWriter, r *http.Request) {
 
 	items := make([]eventTypeJSON, 0)
 	for rows.Next() {
-		var owned, archived int
-		et, err := scanEventTypeRow(rows, &owned, &archived)
+		et, err := scanEventTypeWithOwner(rows, user)
 		if err != nil {
 			h.logger.ErrorContext(r.Context(), "scan event type", "error", err)
 			h.writeError(w, http.StatusInternalServerError, "internal error")
 			return
 		}
-		et.Owned = owned != 0
-		et.Archived = archived != 0
 		items = append(items, *et)
 	}
 	if err := rows.Err(); err != nil {
@@ -458,10 +569,8 @@ func (h *Handler) GetEventType(w http.ResponseWriter, r *http.Request) {
 	user, _ := userFromContext(r.Context())
 	slug := r.PathValue("slug")
 
-	var owned, archived int
-	var ownerName, ownerEmail string
-	row := h.db.QueryRowContext(r.Context(), getEventTypeQuery, user.ID, slug, user.ID, user.ID)
-	et, err := scanEventTypeRow(row, &owned, &ownerName, &ownerEmail, &archived)
+	row := h.db.QueryRowContext(r.Context(), getEventTypeQuery, slug, boolArg(user.IsAdmin), user.ID, user.ID)
+	et, err := scanEventTypeWithOwner(row, user)
 	if err != nil {
 		h.logger.ErrorContext(r.Context(), "get event type", "error", err)
 		h.writeError(w, http.StatusInternalServerError, "internal error")
@@ -470,12 +579,6 @@ func (h *Handler) GetEventType(w http.ResponseWriter, r *http.Request) {
 	if et == nil {
 		h.writeError(w, http.StatusNotFound, "event type not found")
 		return
-	}
-	et.Owned = owned != 0
-	et.Archived = archived != 0
-	if !et.Owned { // read-only host: surface who to contact for changes
-		et.OwnerName = ownerName
-		et.OwnerEmail = ownerEmail
 	}
 	et.InviteSenderReady = h.inviteSenderReady(r.Context())
 	if err := h.loadReminders(r.Context(), et.ID, et); err != nil {
@@ -509,10 +612,14 @@ func (h *Handler) PatchEventType(w http.ResponseWriter, r *http.Request) {
 		MaxFutureDays       *int    `json:"max_future_days"`
 		MaxActiveBookings   *int    `json:"max_active_bookings"`
 		IsActive            *bool   `json:"is_active"`
-		IsPublic            *bool   `json:"is_public"`
+		Visibility          *string `json:"visibility"`
 		AllowPhoneCall      *bool   `json:"allow_phone_call"`
 		ShowTakenSlots      *bool   `json:"show_taken_slots"`
+		AnswersInHostEmail  *bool   `json:"answers_in_host_email"`
+		ShowNextAvailable   *bool   `json:"show_next_available"`
 		InviteDelivery      *string `json:"invite_delivery"`
+		RedirectURL         *string `json:"redirect_url"` // "" clears it
+		RedirectWithID      *bool   `json:"redirect_with_booking_id"`
 		Archived            *bool   `json:"archived"`
 		forkEventTypeFields
 		MsgConfirmation  *string `json:"msg_confirmation"`
@@ -633,7 +740,7 @@ func (h *Handler) PatchEventType(w http.ResponseWriter, r *http.Request) {
 		}
 		// A price is only bookable once payments are configured — block the footgun of a
 		// paid event type that no one can actually book.
-		if *req.PriceCents > 0 && h.getStripe() == nil {
+		if *req.PriceCents > 0 && h.getPaymentProvider() == nil {
 			h.writeError(w, http.StatusBadRequest, "connect Stripe in Settings → Payments before setting a price")
 			return
 		}
@@ -654,12 +761,13 @@ func (h *Handler) PatchEventType(w http.ResponseWriter, r *http.Request) {
 		}
 		set("is_active", v)
 	}
-	if req.IsPublic != nil {
-		v := 0
-		if *req.IsPublic {
-			v = 1
+	if req.Visibility != nil {
+		v := Visibility(*req.Visibility)
+		if !v.settable() {
+			h.writeError(w, http.StatusBadRequest, "visibility must be 'public', 'unlisted' or 'private'")
+			return
 		}
-		set("is_public", v)
+		set("visibility", string(v))
 	}
 	if req.AllowPhoneCall != nil {
 		set("allow_phone_call", *req.AllowPhoneCall)
@@ -671,11 +779,24 @@ func (h *Handler) PatchEventType(w http.ResponseWriter, r *http.Request) {
 		}
 		set("show_taken_slots", v)
 	}
+	if req.RedirectWithID != nil {
+		set("redirect_with_booking_id", *req.RedirectWithID)
+	}
+	if req.AnswersInHostEmail != nil {
+		set("answers_in_host_email", *req.AnswersInHostEmail)
+	}
+	if req.ShowNextAvailable != nil {
+		v := 0
+		if *req.ShowNextAvailable {
+			v = 1
+		}
+		set("show_next_available", v)
+	}
 	var newInviteDelivery string
 	if req.InviteDelivery != nil {
 		mode, ok := normalizeInviteDelivery(*req.InviteDelivery)
 		if !ok {
-			h.writeError(w, http.StatusBadRequest, "invite_delivery must be 'calendar' or 'calnode'")
+			h.writeError(w, http.StatusBadRequest, "invite_delivery must be 'calendar', 'calnode' or 'none'")
 			return
 		}
 		newInviteDelivery = mode
@@ -746,16 +867,18 @@ func (h *Handler) PatchEventType(w http.ResponseWriter, r *http.Request) {
 		set(s.col, nullableString(strings.TrimSpace(*s.val)))
 	}
 
-	// Look up the event type ID + current location (needed for reminder upsert, to
-	// verify ownership, and to validate the effective online-meeting location below).
-	var etID, curLocType, curLocVal, curInviteDelivery, curConfOpts string
-	if err := h.db.QueryRowContext(r.Context(),
-		`SELECT id, location_type, COALESCE(location_value, ''), invite_delivery, conference_options FROM event_types WHERE slug = ? AND user_id = ?`, slug, user.ID).
-		Scan(&etID, &curLocType, &curLocVal, &curInviteDelivery, &curConfOpts); err != nil {
-		if err == sql.ErrNoRows {
-			h.writeError(w, http.StatusNotFound, "event type not found")
-			return
-		}
+	// Look up the event type ID, owner + current location (needed for reminder upsert,
+	// to verify the caller may edit it, and to validate the effective online-meeting
+	// location below).
+	var etID, ownerID, curLocType, curLocVal, curInviteDelivery, curRedirectURL, curConfOpts string
+	err := h.db.QueryRowContext(r.Context(),
+		`SELECT id, user_id, location_type, COALESCE(location_value, ''), invite_delivery, COALESCE(redirect_url, ''), conference_options FROM event_types WHERE slug = ?`, slug).
+		Scan(&etID, &ownerID, &curLocType, &curLocVal, &curInviteDelivery, &curRedirectURL, &curConfOpts)
+	if err == sql.ErrNoRows || (err == nil && !canManageEventType(user, ownerID)) {
+		h.writeError(w, http.StatusNotFound, "event type not found")
+		return
+	}
+	if err != nil {
 		h.logger.ErrorContext(r.Context(), "patch event type: lookup id", "error", err)
 		h.writeError(w, http.StatusInternalServerError, "internal error")
 		return
@@ -785,8 +908,15 @@ func (h *Handler) PatchEventType(w http.ResponseWriter, r *http.Request) {
 	if req.LocationValue != nil {
 		effLocVal = *req.LocationValue
 	}
+	//
+	// Validated against the event type's OWNER, not the caller, so an admin edit applies
+	// the same rule the owner's own edit always has and the admin's connections prove
+	// nothing. A Meet, Teams or Zoom link is minted at booking time by the PRIMARY host's
+	// account (mintMeetingLink), i.e. the event type's host, which need not be the owner: the
+	// host list can exclude them, and round-robin or collective pick among several. This
+	// check does not look at the hosts.
 	if effLocType != curLocType || effLocVal != curLocVal {
-		if err := h.validateLocation(r.Context(), user.ID, effLocType, &effLocVal); err != nil {
+		if err := h.validateLocation(r.Context(), ownerID, effLocType, &effLocVal); err != nil {
 			h.writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -821,12 +951,29 @@ func (h *Handler) PatchEventType(w http.ResponseWriter, r *http.Request) {
 		} else {
 			before = nil // nothing was offered: every option is new
 		}
-		if err := h.validateConferenceOptions(r.Context(), user.ID, effLocType, before, parseConferenceOptions(newConfOpts)); err != nil {
+		if err := h.validateConferenceOptions(r.Context(), ownerID, effLocType, before, parseConferenceOptions(newConfOpts)); err != nil {
 			h.writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 	}
 	req.forkEventTypeFields.each(set)
+
+	// And for the redirect: the editor re-submits it on every save, so a stored value that
+	// no longer passes (written by hand, or before a rule was tightened; servedRedirectURL
+	// already serves it as no redirect) must not lock the operator out of other fields.
+	// A changed value is validated; an unchanged one is left as it is.
+	if req.RedirectURL != nil && strings.TrimSpace(*req.RedirectURL) != curRedirectURL {
+		v, ok := validRedirectURL(*req.RedirectURL)
+		if !ok {
+			h.writeError(w, http.StatusBadRequest, errRedirectURL)
+			return
+		}
+		if v == "" {
+			set("redirect_url", nil)
+		} else {
+			set("redirect_url", v)
+		}
+	}
 
 	// The slug is the public booking URL, so renaming one that is already in circulation
 	// breaks every link to it: an invitation in somebody's inbox, a page embedding the
@@ -867,9 +1014,9 @@ func (h *Handler) PatchEventType(w http.ResponseWriter, r *http.Request) {
 
 	// Apply the event_types UPDATE if there are scalar fields to change.
 	if len(setClauses) > 0 {
-		args = append(args, slug, user.ID)
+		args = append(args, etID)
 		res, err := h.db.ExecContext(r.Context(),
-			"UPDATE event_types SET "+strings.Join(setClauses, ", ")+" WHERE slug = ? AND user_id = ?", // #nosec G202 -- setClauses is built by set()/the literal col list above; every column name is a hardcoded string, every value is bound via args...
+			"UPDATE event_types SET "+strings.Join(setClauses, ", ")+" WHERE id = ?", // #nosec G202 -- setClauses is built by set()/the literal col list above; every column name is a hardcoded string, every value is bound via args...
 			args...)
 		if err != nil {
 			if db.IsUniqueViolation(err) {
@@ -902,8 +1049,7 @@ func (h *Handler) PatchEventType(w http.ResponseWriter, r *http.Request) {
 
 	// effectiveSlug, not slug: a rename above moved the row out from under the name this
 	// request arrived on, and re-reading by that name would 404 a patch that succeeded.
-	row := h.db.QueryRowContext(r.Context(),
-		selectETCols+" WHERE slug = ? AND user_id = ?", effectiveSlug, user.ID)
+	row := h.db.QueryRowContext(r.Context(), selectETCols+" WHERE slug = ?", effectiveSlug)
 	et, err := scanEventType(row)
 	if err != nil {
 		h.logger.ErrorContext(r.Context(), "fetch patched event type", "error", err)
@@ -915,7 +1061,8 @@ func (h *Handler) PatchEventType(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	et.Owned = true // only the owner can patch
+	et.setOwnership(user, ownerID)
+	h.logForeignEventTypeChange(r.Context(), "update", etID, ownerID, user)
 	h.writeJSON(w, http.StatusOK, et)
 }
 
@@ -952,10 +1099,12 @@ func (h *Handler) replaceReminders(ctx context.Context, etID string, newHours []
 // DeleteEventType handles DELETE /v1/event-types/{slug}.
 func (h *Handler) DeleteEventType(w http.ResponseWriter, r *http.Request) {
 	user, _ := userFromContext(r.Context())
-	slug := r.PathValue("slug")
+	etID, ownerID := h.eventTypeForEditor(w, r, r.PathValue("slug"), user)
+	if etID == "" {
+		return
+	}
 
-	res, err := h.db.ExecContext(r.Context(),
-		`DELETE FROM event_types WHERE slug = ? AND user_id = ?`, slug, user.ID)
+	res, err := h.db.ExecContext(r.Context(), `DELETE FROM event_types WHERE id = ?`, etID)
 	if err != nil {
 		if db.IsForeignKeyViolation(err) {
 			h.writeError(w, http.StatusConflict, "this event type has bookings in its history (including cancelled ones) and can't be deleted — deactivate it instead")
@@ -970,5 +1119,6 @@ func (h *Handler) DeleteEventType(w http.ResponseWriter, r *http.Request) {
 		h.writeError(w, http.StatusNotFound, "event type not found")
 		return
 	}
+	h.logForeignEventTypeChange(r.Context(), "delete", etID, ownerID, user)
 	w.WriteHeader(http.StatusNoContent)
 }
