@@ -95,16 +95,19 @@ func (h *Handler) CallbackGoogle(w http.ResponseWriter, r *http.Request) {
 // POST /v1/auth/logout
 func (h *Handler) Logout(w http.ResponseWriter, r *http.Request) {
 	var oidcSession bool
+	var sessionID, logoutEnc string
 	// Only delete the session if the cookie value corresponds to an actual row,
 	// so a forged or empty cookie cannot be used to trigger arbitrary deletes.
 	if cookie, err := r.Cookie(sessionCookieName); err == nil && cookie.Value != "" {
+		sessionID = cookie.Value
 		// Best-effort: logout must proceed (cookie is cleared below) even if this fails;
 		// worst case is a harmless stale row that the session's own expiry cleans up.
-		//nolint:errcheck
-		// #nosec G104
-		h.db.QueryRowContext(r.Context(),
-			`DELETE FROM sessions WHERE id = ? RETURNING oidc = 1 AND expires_at > ?`,
-			cookie.Value, time.Now().UTC().Format(time.RFC3339)).Scan(&oidcSession)
+		if err := h.db.QueryRowContext(r.Context(),
+			`DELETE FROM sessions WHERE id = ? RETURNING oidc = 1 AND expires_at > ?
+			 AND EXISTS(SELECT 1 FROM users WHERE id = sessions.user_id AND archived_at IS NULL), oidc_logout_enc`,
+			sessionID, time.Now().UTC().Format(time.RFC3339)).Scan(&oidcSession, &logoutEnc); err != nil {
+			oidcSession = false
+		}
 	}
 	http.SetCookie(w, &http.Cookie{ // #nosec G124 -- HttpOnly/SameSite/Secure are all set; Secure is h.secureCookie (dynamic on BASE_URL scheme), which gosec's static check can't verify
 		Name:     sessionCookieName,
@@ -115,11 +118,8 @@ func (h *Handler) Logout(w http.ResponseWriter, r *http.Request) {
 		SameSite: http.SameSiteLaxMode,
 		Secure:   h.secureCookie,
 	})
-	if oidcSession && h.oidc != nil {
-		if dest := h.oidc.LogoutURL(); dest != "" {
-			http.Redirect(w, r, dest, http.StatusSeeOther) // #nosec G710 -- discovered from the configured OIDC issuer
-			return
-		}
+	if oidcSession && h.oidc != nil && h.logoutOIDC(w, r, sessionID, logoutEnc) {
+		return
 	}
 	http.Redirect(w, r, "/admin/login", http.StatusFound)
 }

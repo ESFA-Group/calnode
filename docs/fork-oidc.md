@@ -54,9 +54,18 @@ address requires reconciliation. Calendar account addresses play no part.
 
 ## Sessions and rollback
 
-Calnode issues a local session for up to 12 hours. Sign out clears it first,
-then redirects to the discovered logout endpoint if available. Keycloak may
-ask for confirmation. Local sign-in methods retain their usual logout behavior.
+Calnode issues a local session for up to 12 hours. For providers that advertise
+`end_session_endpoint`, migration 90011 lets Calnode store the verified ID token
+encrypted with the session. Sign out deletes that session first, then the
+browser posts the token as `id_token_hint` to the original provider. The token
+stays out of URLs. Allow the logout POST through the proxy and keep request
+bodies out of access logs.
+
+With the same Keycloak session, a single click signs out of both services.
+If the browser switched accounts or the Calnode session predates migration
+90011, Keycloak may require confirmation. If the provider is unavailable,
+check central sign-out separately. Password and other non-OIDC logins sign out
+of Calnode only.
 
 Provider-side logout, group changes and provider session expiry do not terminate
 an existing Calnode session. For offboarding, revoke provider access, remove

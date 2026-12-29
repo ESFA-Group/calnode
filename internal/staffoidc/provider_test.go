@@ -77,6 +77,7 @@ func TestOIDC(t *testing.T) {
 	signer := newSigner(privateKey)
 	var issuer string
 	var responseToken atomic.Value
+	var logoutEndpoint atomic.Value
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		var response any
@@ -85,7 +86,7 @@ func TestOIDC(t *testing.T) {
 			response = map[string]any{
 				"issuer": issuer, "authorization_endpoint": issuer + "/auth",
 				"token_endpoint": issuer + "/token", "jwks_uri": issuer + "/certs",
-				"end_session_endpoint":                  issuer + "/logout?existing=yes",
+				"end_session_endpoint":                  logoutEndpoint.Load().(string),
 				"id_token_signing_alg_values_supported": []string{"RS256"},
 			}
 		case "/realm/certs":
@@ -114,6 +115,7 @@ func TestOIDC(t *testing.T) {
 	}))
 	defer server.Close()
 	issuer = server.URL + "/realm"
+	logoutEndpoint.Store(issuer + "/logout?existing=yes")
 	p, err := New(t.Context(), testConfig(issuer), baseURL)
 	if err != nil {
 		t.Fatal(err)
@@ -129,14 +131,8 @@ func TestOIDC(t *testing.T) {
 		!strings.Contains(q.Get("scope"), "openid") {
 		t.Fatalf("unexpected authorization URL: %s", u)
 	}
-	u, err = url.Parse(p.LogoutURL())
-	if err != nil {
-		t.Fatal(err)
-	}
-	q = u.Query()
-	if u.Path != "/realm/logout" || q.Get("client_id") != "test-client" ||
-		q.Get("post_logout_redirect_uri") != baseURL+"/admin/login" || q.Get("existing") != "yes" {
-		t.Fatalf("unexpected logout URL: %s", u)
+	if p.Logout() != (Logout{Issuer: issuer, Endpoint: issuer + "/logout?existing=yes", ClientID: "test-client", RedirectURI: baseURL + "/admin/login"}) {
+		t.Fatal("unexpected logout configuration")
 	}
 
 	claims := func() map[string]any {
@@ -173,8 +169,12 @@ func TestOIDC(t *testing.T) {
 			}
 			setToken(signer, fields)
 			id, err := verify(t.Context())
-			if err != nil || id != (Identity{Issuer: issuer, Subject: "existing-identity", Email: "staff@example.test"}) {
-				t.Fatalf("unexpected identity: %+v, %v", id, err)
+			if err != nil || id != (Identity{Issuer: issuer, Subject: "existing-identity", Email: "staff@example.test", IDToken: responseToken.Load().(string)}) {
+				t.Fatal("unexpected verified identity")
+			}
+			encoded, err := json.Marshal(id)
+			if err != nil || strings.Contains(string(encoded), id.IDToken) || strings.Contains(string(encoded), "IDToken") {
+				t.Fatal("identity serialization must omit ID token")
 			}
 		})
 	}
@@ -216,14 +216,27 @@ func TestOIDC(t *testing.T) {
 			t.Fatal(err)
 		}
 		setToken(newSigner(other), claims())
-		if _, err := verify(t.Context()); err == nil {
+		if id, err := verify(t.Context()); err == nil || id != (Identity{}) {
 			t.Fatal("invalid signature accepted")
 		}
 	})
 	t.Run("missing token", func(t *testing.T) {
 		responseToken.Store("")
-		if _, err := verify(t.Context()); err == nil {
+		if id, err := verify(t.Context()); err == nil || id != (Identity{}) {
 			t.Fatal("missing ID token accepted")
+		}
+	})
+	t.Run("logout unsupported", func(t *testing.T) {
+		logoutEndpoint.Store("")
+		p, err := New(t.Context(), testConfig(issuer), baseURL)
+		if err != nil || p.Logout() != (Logout{}) {
+			t.Fatal("missing end session endpoint must disable provider logout")
+		}
+	})
+	t.Run("insecure logout endpoint", func(t *testing.T) {
+		logoutEndpoint.Store("http://example.test/logout")
+		if p, err := New(t.Context(), testConfig(issuer), baseURL); err == nil || p != nil {
+			t.Fatal("insecure logout endpoint accepted")
 		}
 	})
 }

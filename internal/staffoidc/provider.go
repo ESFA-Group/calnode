@@ -55,6 +55,14 @@ type Identity struct {
 	Issuer  string
 	Subject string
 	Email   string
+	IDToken string `json:"-"`
+}
+
+type Logout struct {
+	Issuer      string
+	Endpoint    string
+	ClientID    string
+	RedirectURI string
 }
 
 type Provider struct {
@@ -62,7 +70,7 @@ type Provider struct {
 	oauth    oauth2.Config
 	verifier *oidc.IDTokenVerifier
 	client   *http.Client
-	logout   string
+	logout   Logout
 }
 
 // New discovers the provider before accepting logins. Empty config disables this login method.
@@ -109,15 +117,15 @@ func New(ctx context.Context, cfg Config, baseURL string) (*Provider, error) {
 		client:   client,
 	}
 	if metadata.LogoutURL != "" {
-		u, err := endpointURL(metadata.LogoutURL)
-		if err != nil {
+		if _, err := endpointURL(metadata.LogoutURL); err != nil {
 			return nil, err
 		}
-		q := u.Query()
-		q.Set("client_id", cfg.ClientID)
-		q.Set("post_logout_redirect_uri", baseURL+"/admin/login")
-		u.RawQuery = q.Encode()
-		p.logout = u.String()
+		p.logout = Logout{
+			Issuer:      cfg.Issuer,
+			Endpoint:    metadata.LogoutURL,
+			ClientID:    cfg.ClientID,
+			RedirectURI: baseURL + "/admin/login",
+		}
 	}
 	return p, nil
 }
@@ -167,9 +175,9 @@ func (p *Provider) Verify(ctx context.Context, code, nonce, verifier string) (Id
 	if !slices.Contains(claims.Groups, p.config.Group) {
 		return Identity{}, errors.New("OIDC group membership required")
 	}
-	return Identity{Issuer: id.Issuer, Subject: id.Subject, Email: claims.Email}, nil
+	return Identity{Issuer: id.Issuer, Subject: id.Subject, Email: claims.Email, IDToken: raw}, nil
 }
 
-func (p *Provider) LogoutURL() string {
+func (p *Provider) Logout() Logout {
 	return p.logout
 }
