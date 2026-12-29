@@ -374,7 +374,8 @@ func (h *Handler) staffCalendarBookings(ctx context.Context, hostIDs []string, f
 		args = append(args, id)
 	}
 	args = append(args, to.Format(time.RFC3339Nano), from.Format(time.RFC3339Nano))
-	rows, err := h.db.QueryContext(ctx, `
+	rows, err := h.db.QueryContext(ctx, // #nosec G701 -- only the host count affects the SQL; host IDs and dates are bound via args.
+		`
 		SELECT DISTINCT b.id, b.event_type_id, COALESCE(et.name, ''), b.host_id, b.start_at, b.end_at, b.status,
 		       COALESCE(b.location_type, ''), COALESCE(b.location_value, ''),
 		       COALESCE(a.name, ''), COALESCE(a.email, ''), COALESCE(a.iana_timezone, '')
@@ -384,7 +385,7 @@ func (h *Handler) staffCalendarBookings(ctx context.Context, hostIDs []string, f
 		LEFT JOIN booking_attendees a ON a.booking_id = b.id AND a.is_organizer = 1
 		WHERE bh.user_id IN (`+placeholders(len(hostIDs))+`) AND b.status != 'cancelled'
 		  AND b.start_at < ? AND b.end_at > ?
-		ORDER BY b.start_at LIMIT 2000`, args...)
+		ORDER BY b.start_at LIMIT 2000`, args...) // #nosec G202 -- placeholders generates only comma-separated question marks.
 	if err != nil {
 		return nil, err
 	}
