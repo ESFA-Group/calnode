@@ -107,10 +107,12 @@ func (h *Handler) AuthorizeMCP(w http.ResponseWriter, r *http.Request) {
 	_, email, ok := h.sessionUser(r)
 	if !ok {
 		// Not signed in — bounce through the existing SSO login and return here.
-		if h.getGoogleAuth() != nil || h.getMicrosoftAuth() != nil {
+		if h.getGoogleAuth() != nil || h.getMicrosoftAuth() != nil || h.oidc != nil {
 			h.setOAuthReturn(w, r.URL.RequestURI())
-			dest := "/v1/auth/login"
-			if h.getGoogleAuth() == nil {
+			dest := "/v1/auth/oidc/login"
+			if h.getGoogleAuth() != nil {
+				dest = "/v1/auth/login"
+			} else if h.getMicrosoftAuth() != nil {
 				dest = "/v1/auth/microsoft/login"
 			}
 			http.Redirect(w, r, dest, http.StatusFound)

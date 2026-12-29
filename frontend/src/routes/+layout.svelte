@@ -8,7 +8,7 @@
 	import { prefs, prefsFromUser } from '$lib/prefs';
 	import { t } from '$lib/i18n';
 	import { Toaster } from '$lib/components/ui/sonner';
-	import { buttonVariants } from '$lib/components/ui/button';
+	import { Button, buttonVariants } from '$lib/components/ui/button';
 	import * as Dialog from '$lib/components/ui/dialog';
 	import DemoBanner from '$lib/components/demo-banner.svelte';
 	import XIcon from '@lucide/svelte/icons/x';
@@ -229,11 +229,6 @@
 		checking = false;
 	});
 
-	async function logout() {
-		await fetch('/v1/auth/logout', { method: 'POST', credentials: 'same-origin' });
-		window.location.href = '/admin/login';
-	}
-
 	function initials(name: string) {
 		return name
 			.split(' ')
@@ -363,17 +358,16 @@
 					</svg>
 					{$t('layout.reportIssue')}
 				</button>
-				<button
-					onclick={logout}
-					class="flex w-full items-center gap-2.5 rounded-md px-2.5 py-2 text-sm font-medium text-sidebar-foreground/60 transition-colors hover:bg-sidebar-accent/60 hover:text-sidebar-accent-foreground"
-				>
-					<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="shrink-0">
-						<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
-						<polyline points="16 17 21 12 16 7"/>
-						<line x1="21" y1="12" x2="9" y2="12"/>
-					</svg>
-					{$t('layout.signOut')}
-				</button>
+				<form method="post" action="/v1/auth/logout" data-sveltekit-reload>
+					<Button type="submit" variant="ghost" class="h-auto w-full justify-start gap-2.5 rounded-md px-2.5 py-2 text-sm text-sidebar-foreground/60 hover:bg-sidebar-accent/60 hover:text-sidebar-accent-foreground">
+						<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="shrink-0" aria-hidden="true">
+							<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/>
+							<polyline points="16 17 21 12 16 7"/>
+							<line x1="21" y1="12" x2="9" y2="12"/>
+						</svg>
+						{$t('layout.signOut')}
+					</Button>
+				</form>
 				{#if version}
 					<a
 						href={RELEASES_URL}

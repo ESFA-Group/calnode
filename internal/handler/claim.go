@@ -30,6 +30,9 @@ func (h *Handler) AuthStatus(w http.ResponseWriter, r *http.Request) {
 	if h.getMicrosoftAuth() != nil {
 		providers = append(providers, "microsoft")
 	}
+	if h.oidc != nil {
+		providers = append(providers, "oidc")
+	}
 
 	// Best-effort status flag: on query error emailLoginCount simply stays 0 (treated
 	// as "no email-login users yet"), which is a safe default for this UI hint.

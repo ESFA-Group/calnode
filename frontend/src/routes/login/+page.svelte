@@ -158,10 +158,12 @@
 
 	const showGoogle = $derived(status?.providers?.includes('google') ?? false);
 	const showMicrosoft = $derived(status?.providers?.includes('microsoft') ?? false);
+	const showOIDC = $derived(status?.providers?.includes('oidc') ?? false);
 	const showEmail = $derived(status?.email_login ?? false);
 	const showForgot = $derived(status?.smtp_configured ?? false);
 	const showMagic = $derived(status?.smtp_configured ?? false);
-	const showDivider = $derived((showGoogle || showMicrosoft) && showEmail);
+	const showProvider = $derived(showGoogle || showMicrosoft || showOIDC);
+	const showDivider = $derived(showProvider && showEmail);
 </script>
 
 <svelte:head><title>{$t('auth.login.headTitle')}</title></svelte:head>
@@ -226,6 +228,12 @@
 				</Button>
 			{/if}
 
+			{#if showOIDC}
+				<Button variant="outline" class="h-11 w-full {showGoogle || showMicrosoft ? 'mt-3' : ''}" onclick={() => window.location.href = '/v1/auth/oidc/login'}>
+					{$t('auth.login.oidc')}
+				</Button>
+			{/if}
+
 			{#if showDivider}
 				<div class="my-4 flex items-center gap-3 text-xs text-muted-foreground">
 					<div class="h-px flex-1 bg-border"></div>
@@ -256,7 +264,7 @@
 			{/if}
 
 			{#if showMagic}
-				{#if showGoogle || showMicrosoft || showEmail}
+				{#if showProvider || showEmail}
 					<div class="my-4 flex items-center gap-3 text-xs text-muted-foreground">
 						<div class="h-px flex-1 bg-border"></div>
 						{$t('common.or')}
@@ -283,7 +291,7 @@
 				{/if}
 			{/if}
 
-			{#if !showGoogle && !showMicrosoft && !showEmail && !showMagic}
+			{#if !showProvider && !showEmail && !showMagic}
 				<p class="text-center text-sm text-muted-foreground">{$t('auth.login.noMethods')}</p>
 			{/if}
 		{/if}

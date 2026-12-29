@@ -8,6 +8,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/calnode/calnode/internal/staffoidc"
 )
 
 type Config struct {
@@ -34,6 +36,8 @@ type Config struct {
 	// Google OAuth (calendar + sign-in)
 	GoogleClientID     string
 	GoogleClientSecret string
+
+	OIDC staffoidc.Config
 
 	// Microsoft 365 / Outlook (calendar) — env-only; tenant defaults to "common".
 	MicrosoftClientID     string
@@ -133,6 +137,13 @@ func Load() *Config {
 		GoogleClientID:     getEnv("GOOGLE_CLIENT_ID", ""),
 		GoogleClientSecret: getEnv("GOOGLE_CLIENT_SECRET", ""),
 
+		OIDC: staffoidc.Config{
+			Issuer:       os.Getenv("OIDC_ISSUER"),
+			ClientID:     os.Getenv("OIDC_CLIENT_ID"),
+			ClientSecret: os.Getenv("OIDC_CLIENT_SECRET"),
+			Group:        os.Getenv("OIDC_REQUIRED_GROUP"),
+		},
+
 		MicrosoftClientID:     getEnv("MICROSOFT_CLIENT_ID", ""),
 		MicrosoftClientSecret: getEnv("MICROSOFT_CLIENT_SECRET", ""),
 		MicrosoftTenant:       getEnv("MICROSOFT_TENANT", "common"),
@@ -170,6 +181,9 @@ func Load() *Config {
 // UI would end up MORE embeddable than with the setting unset, and nothing in the
 // response would say so.
 func (c *Config) Validate() error {
+	if err := c.OIDC.Validate(); err != nil {
+		return fmt.Errorf("OIDC: %w", err)
+	}
 	for _, origin := range c.FrameAncestors {
 		if err := validFrameAncestor(origin); err != nil {
 			return fmt.Errorf("FRAME_ANCESTORS: %w", err)

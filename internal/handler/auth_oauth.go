@@ -66,6 +66,10 @@ func (h *Handler) finishOAuthLogin(w http.ResponseWriter, r *http.Request, email
 		http.Redirect(w, r, "/admin/login?error=session", http.StatusFound)
 		return
 	}
+	h.redirectAfterOAuthLogin(w, r)
+}
+
+func (h *Handler) redirectAfterOAuthLogin(w http.ResponseWriter, r *http.Request) {
 	// If this login was initiated by an MCP "Connect" flow, return to /oauth/authorize
 	// (the consent step) rather than the admin home.
 	if dest, ok := h.consumeOAuthReturn(w, r); ok {

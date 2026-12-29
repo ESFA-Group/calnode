@@ -40,6 +40,7 @@ type Handler struct {
 	authMu          sync.RWMutex
 	googleAuth      *oauth2.Config
 	microsoftAuth   *oauth2.Config
+	oidc            oidcLoginProvider // configured at startup
 	secureCookie    bool
 	llmMu           sync.RWMutex
 	llm             *llm.Client // nil when the optional LLM layer is off/unconfigured
@@ -164,6 +165,10 @@ func (h *Handler) SetEncKey(hexKey string) {
 // and team invites.
 func (h *Handler) SetBaseURL(url string) {
 	h.baseURL = url
+}
+
+func (h *Handler) SetCookieSecure(secure bool) {
+	h.secureCookie = secure
 }
 
 // SetPublicBaseURL sets the booker-facing host used for booking-page links and

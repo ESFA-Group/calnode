@@ -919,6 +919,7 @@
 			"title": "Connexion à Calnode",
 			"google": "Se connecter avec Google",
 			"microsoft": "Se connecter avec Microsoft",
+			"oidc": "Se connecter avec SSO",
 			"email": "E-mail",
 			"password": "Mot de passe",
 			"forgotPassword": "Mot de passe oublié ?",

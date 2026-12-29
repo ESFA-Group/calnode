@@ -919,6 +919,7 @@
 			"title": "Sign in to Calnode",
 			"google": "Sign in with Google",
 			"microsoft": "Sign in with Microsoft",
+			"oidc": "Sign in with SSO",
 			"email": "Email",
 			"password": "Password",
 			"forgotPassword": "Forgot password?",

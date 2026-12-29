@@ -919,6 +919,7 @@
 			"title": "Inloggen bij Calnode",
 			"google": "Inloggen met Google",
 			"microsoft": "Inloggen met Microsoft",
+			"oidc": "Inloggen met SSO",
 			"email": "E-mail",
 			"password": "Wachtwoord",
 			"forgotPassword": "Wachtwoord vergeten?",

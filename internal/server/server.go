@@ -20,6 +20,7 @@ import (
 	"github.com/calnode/calnode/internal/llm"
 	"github.com/calnode/calnode/internal/mailer"
 	"github.com/calnode/calnode/internal/secret"
+	"github.com/calnode/calnode/internal/staffoidc"
 
 	"github.com/calnode/calnode/internal/payments"
 	"github.com/calnode/calnode/internal/webhook"
@@ -86,6 +87,7 @@ func shadowedEnv(entries []envEntry) []string {
 func BuildHandler(ctx context.Context, cfg *config.Config, db *sql.DB, logger *slog.Logger) (*handler.Handler, func()) {
 	h := handler.New(db, logger)
 	h.SetBaseURL(cfg.BaseURL)
+	h.SetCookieSecure(cfg.CookieSecure)
 	h.SetPublicBaseURL(cfg.PublicBaseURL)
 	// DATA_DIR, defaulting to the relative "data" every deployment has always used.
 	// The fallback is repeated here because tests build a Config literal that skips
@@ -378,6 +380,19 @@ func New(ctx context.Context, cfg *config.Config, db *sql.DB, logger *slog.Logge
 	mux.HandleFunc("GET /v1/auth/callback", authRL(h.CallbackGoogle))
 	mux.HandleFunc("GET /v1/auth/microsoft/login", authRL(h.LoginMicrosoft))
 	mux.HandleFunc("GET /v1/auth/microsoft/callback", authRL(h.CallbackMicrosoft))
+	if cfg.OIDC.Issuer != "" && !cfg.DemoMode {
+		discoveryCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		provider, err := staffoidc.New(discoveryCtx, cfg.OIDC, cfg.BaseURL)
+		cancel()
+		if err != nil {
+			// A provider outage must not block local recovery or public bookings.
+			logger.Error("OIDC discovery failed, SSO disabled until restart", "error", err)
+		} else {
+			h.SetOIDC(provider)
+			mux.HandleFunc("GET /v1/auth/oidc/login", authRL(h.LoginOIDC))
+			mux.HandleFunc("GET /v1/auth/oidc/callback", authRL(h.CallbackOIDC))
+		}
+	}
 	mux.HandleFunc("POST /v1/auth/logout", h.Logout)
 	// Sign out everywhere. Own sessions for anyone; someone else's for an admin, which
 	// is the offboarding half. Also cuts that user's MCP OAuth tokens.
