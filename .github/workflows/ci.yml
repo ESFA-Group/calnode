@@ -1,13 +1,15 @@
 name: CI
 
 # Type-checks the SvelteKit admin app (svelte-check) and builds + tests the Go backend on every
-# push to main and on PRs. The Go binary go:embeds frontend/build, so the frontend is built first
+# push to the main, development and deployment branches, on PRs, and on manual runs.
+# The Go binary go:embeds frontend/build, so the frontend is built first
 # (otherwise `go build` fails on the missing embed dir). modernc SQLite is pure-Go → no CGO/C
 # toolchain needed.
 on:
   push:
-    branches: [main]
+    branches: [main, dev/eyeholeman0, deploy/we]
   pull_request:
+  workflow_dispatch:
 
 # Read-only token. The job checks out the repository and fetches the base
 # branch, and writes nothing back to GitHub.
@@ -84,6 +86,9 @@ jobs:
           node-version: 26
           cache: pnpm
           cache-dependency-path: frontend/pnpm-lock.yaml
+
+      - name: Booking and meeting-room JavaScript tests
+        run: node --test internal/handler/assets/*.test.js
 
       - name: Install frontend deps
         working-directory: frontend

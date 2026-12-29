@@ -5,11 +5,12 @@ name: CodeQL
 # widget and the video room. Findings land in the repository's Security tab
 # under Code scanning, and on pull requests as annotations.
 #
-# Runs on pushes to main, on pull requests, and weekly, so a newly added query
-# can flag existing code even when nothing has changed.
+# Runs on pushes to main, development and deployment branches, on pull requests,
+# and weekly, so a newly added query can flag existing code even when nothing
+# has changed. Manual runs are also supported.
 on:
   push:
-    branches: [main]
+    branches: [main, dev/eyeholeman0, deploy/we]
   pull_request:
   schedule:
     - cron: '20 5 * * 1' # weekly, Monday
