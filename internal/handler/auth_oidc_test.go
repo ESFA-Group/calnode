@@ -126,13 +126,18 @@ func TestOIDCLoginAndLogout(t *testing.T) {
 			if tc.want == "state" && p.verifyCalls != calls {
 				t.Fatal("invalid state triggered exchange")
 			}
+			cleared := false
 			for _, cookie := range rec.Result().Cookies() {
 				if cookie.Name == sessionCookieName {
 					t.Fatal("denied callback set a session")
 				}
-				if cookie.Name == stateCookie.Name && cookie.MaxAge != -1 {
-					t.Fatal("callback did not clear challenge")
+				if cookie.Name == stateCookie.Name {
+					cleared = cookie.MaxAge == -1 && cookie.Path == "/" && cookie.HttpOnly &&
+						cookie.Secure && cookie.SameSite == http.SameSiteLaxMode
 				}
+			}
+			if !cleared {
+				t.Fatal("callback did not clear the secure challenge cookie")
 			}
 		})
 	}

@@ -30,14 +30,23 @@ func (h *Handler) SetOIDC(p *staffoidc.Provider) {
 	h.oidc = p
 }
 
-func (h *Handler) oidcStateCookie() http.Cookie {
-	name := "calnode_oidc_state"
+func (h *Handler) oidcStateCookieName() string {
 	if h.secureCookie {
-		name = "__Host-" + name
+		return "__Host-calnode_oidc_state"
 	}
-	return http.Cookie{ // #nosec G124 -- Secure is set from instance configuration
-		Name: name, Path: "/", HttpOnly: true, Secure: h.secureCookie, SameSite: http.SameSiteLaxMode,
-	}
+	return "calnode_oidc_state"
+}
+
+func (h *Handler) setOIDCStateCookie(w http.ResponseWriter, value string, maxAge int) {
+	http.SetCookie(w, &http.Cookie{ // #nosec G124 -- Secure follows the instance HTTPS setting, including on deletion.
+		Name:     h.oidcStateCookieName(),
+		Value:    value,
+		MaxAge:   maxAge,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   h.secureCookie,
+		SameSite: http.SameSiteLaxMode,
+	})
 }
 
 // LoginOIDC starts the browser authorization flow with browser-bound state, nonce and PKCE.
@@ -49,10 +58,7 @@ func (h *Handler) LoginOIDC(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	state, nonce, verifier := oauth2.GenerateVerifier(), oauth2.GenerateVerifier(), oauth2.GenerateVerifier()
-	cookie := h.oidcStateCookie()
-	cookie.Value = strings.Join([]string{state, nonce, verifier}, ".")
-	cookie.MaxAge = int(stateDuration.Seconds())
-	http.SetCookie(w, &cookie)
+	h.setOIDCStateCookie(w, strings.Join([]string{state, nonce, verifier}, "."), int(stateDuration.Seconds()))
 	http.Redirect(w, r, h.oidc.AuthURL(state, nonce, verifier), http.StatusFound) // #nosec G710 -- discovered from the configured OIDC issuer
 }
 
@@ -64,10 +70,8 @@ func (h *Handler) CallbackOIDC(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("Referrer-Policy", "no-referrer")
-	clear := h.oidcStateCookie()
-	cookie, err := r.Cookie(clear.Name)
-	clear.MaxAge = -1
-	http.SetCookie(w, &clear)
+	cookie, err := r.Cookie(h.oidcStateCookieName())
+	h.setOIDCStateCookie(w, "", -1)
 	query := r.URL.Query()
 	if err != nil {
 		http.Redirect(w, r, "/admin/login?error=state", http.StatusFound)
